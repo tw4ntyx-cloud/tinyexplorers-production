@@ -17,7 +17,6 @@ from fastapi.testclient import TestClient
 from pymongo.errors import OperationFailure
 from starlette.requests import Request
 
-import google_workspace
 import server  # noqa: E402
 
 ADMIN_API_KEY = os.environ["ADMIN_API_KEY"]
@@ -86,9 +85,12 @@ def test_forged_forwarded_header_cannot_bypass_limits_by_default(client):
 # ----- newsletter de-duplication -----
 
 def test_concurrent_duplicate_signups_store_one_record():
-    async def slow_group_add(email):
-        await asyncio.sleep(0.05)  # both requests pass the find_one() check first
-        return "not_configured"
+    original_find_one = server.db.newsletter.find_one
+
+    async def slow_find_one(*args, **kwargs):
+        result = await original_find_one(*args, **kwargs)
+        await asyncio.sleep(0.05)  # all requests pass the existence check first
+        return result
 
     async def scenario():
         transport = httpx.ASGITransport(app=server.app)
@@ -97,7 +99,7 @@ def test_concurrent_duplicate_signups_store_one_record():
                 *(c.post("/api/newsletter", json={"email": "Race@Example.com"}) for _ in range(3))
             )
 
-    with patch.object(google_workspace, "add_subscriber_to_group", side_effect=slow_group_add):
+    with patch.object(server.db.newsletter, "find_one", side_effect=slow_find_one):
         responses = asyncio.run(scenario())
 
     assert all(r.status_code in (200, 201) for r in responses)

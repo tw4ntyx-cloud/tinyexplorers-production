@@ -43,6 +43,8 @@ TIMEOUT_SECONDS = float(os.environ.get("RESEND_CONTACTS_TIMEOUT_SECONDS", "10"))
 SyncResult = Literal["synced", "not_configured", "failed"]
 
 _segment_id_cache: Optional[str] = None
+# HTTP status of the last failed segment lookup (401/403 = the key lacks Contacts access).
+last_segment_status: Optional[int] = None
 
 
 def _api_key() -> str:
@@ -87,7 +89,7 @@ async def get_segment_id(create_if_missing: bool = False) -> Optional[str]:
     Only the admin sync endpoint passes create_if_missing=True, so public
     traffic can never create duplicate segments.
     """
-    global _segment_id_cache
+    global _segment_id_cache, last_segment_status
     configured = os.environ.get("RESEND_NEWSLETTER_SEGMENT_ID", "").strip()
     if configured:
         return configured
@@ -98,8 +100,10 @@ async def get_segment_id(create_if_missing: bool = False) -> Optional[str]:
     try:
         response = await _request("GET", "/segments")
         if response.status_code != 200:
+            last_segment_status = response.status_code
             _log_failure("segment lookup", response)
             return None
+        last_segment_status = None
         for segment in response.json().get("data", []):
             if segment.get("name") == segment_name():
                 _segment_id_cache = segment.get("id")

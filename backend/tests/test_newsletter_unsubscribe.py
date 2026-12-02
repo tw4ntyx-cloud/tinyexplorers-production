@@ -27,8 +27,8 @@ def client():
 @pytest.fixture()
 def welcome():
     with patch.object(server, "send_newsletter_welcome", new=AsyncMock()) as sent, \
-         patch.object(server.google_workspace, "add_subscriber_to_group", new=AsyncMock(return_value="not_configured")), \
-         patch.object(server.google_workspace, "remove_subscriber_from_group", new=AsyncMock(return_value="removed")) as removed:
+         patch.object(server.resend_audience, "subscribe_contact", new=AsyncMock(return_value="synced")), \
+         patch.object(server.resend_audience, "unsubscribe_contact", new=AsyncMock(return_value="synced")) as removed:
         yield sent, removed
 
 
@@ -57,14 +57,14 @@ def test_unknown_token_gets_the_same_reply_and_changes_nothing(client, welcome):
     _subscribe(client, welcome)
     reply = client.post("/api/newsletter/unsubscribe", json={"token": "x" * 43})
     assert reply.status_code == 200 and reply.json() == server.UNSUBSCRIBE_REPLY
-    assert server.db.newsletter._documents[0]["status"] == "pending"
+    assert server.db.newsletter._documents[0]["status"] == "subscribed"
     welcome[1].assert_not_awaited()
 
 
 def test_email_address_cannot_be_used_as_a_token(client, welcome):
     _subscribe(client, welcome)
     client.post("/api/newsletter/unsubscribe", json={"token": "parent@example.com-padding-padding"})
-    assert server.db.newsletter._documents[0]["status"] == "pending"
+    assert server.db.newsletter._documents[0]["status"] == "subscribed"
 
 
 def test_resubscribing_after_unsubscribe_reactivates_with_a_new_token(client, welcome):
@@ -74,10 +74,10 @@ def test_resubscribing_after_unsubscribe_reactivates_with_a_new_token(client, we
     assert second != first
     row = server.db.newsletter._documents[0]
     assert len(server.db.newsletter._documents) == 1
-    assert row["status"] == "pending" and row["unsubscribe_token_hash"] == server._token_hash(second)
+    assert row["status"] == "subscribed" and row["unsubscribe_token_hash"] == server._token_hash(second)
     # The old link no longer works.
     client.post("/api/newsletter/unsubscribe", json={"token": first})
-    assert server.db.newsletter._documents[0]["status"] == "pending"
+    assert server.db.newsletter._documents[0]["status"] == "subscribed"
 
 
 def test_admin_listing_never_exposes_token_hashes(client, welcome):

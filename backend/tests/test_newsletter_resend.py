@@ -48,9 +48,7 @@ def resend():
          patch.object(server.resend_audience, "is_unsubscribed_in_resend", new=AsyncMock(return_value=False)) as check, \
          patch.object(server.resend_audience, "has_api_key", return_value=True), \
          patch.object(server.resend_audience, "get_segment_id", new=AsyncMock(return_value=SEGMENT)), \
-         patch.object(server, "send_newsletter_welcome", new=AsyncMock()) as welcome, \
-         patch.object(server.google_workspace, "add_subscriber_to_group", new=AsyncMock(return_value="not_configured")), \
-         patch.object(server.google_workspace, "remove_subscriber_from_group", new=AsyncMock(return_value="not_configured")):
+         patch.object(server, "send_newsletter_welcome", new=AsyncMock()) as welcome:
         yield {"subscribe": sub, "unsubscribe": unsub, "check": check, "welcome": welcome}
 
 
@@ -118,7 +116,7 @@ def test_resubscribe_reactivates_the_same_record_and_resend_contact(client, rese
     assert r.status_code == 201 and r.json()["message"] == "Thanks for subscribing!"
     assert len(_rows()) == 1
     row = _rows()[0]
-    assert row["status"] in ("pending", "subscribed") and "resubscribed_at" in row
+    assert row["status"] == "subscribed" and "resubscribed_at" in row
     assert resend["subscribe"].await_count == 2  # initial + resubscribe
     assert resend["welcome"].await_count == 2
 
@@ -300,4 +298,4 @@ def test_admin_diagnostics_requires_key_and_reveals_no_secrets(client, monkeypat
         body = client.get("/api/admin/diagnostics", headers=ADMIN).json()
     assert body["resend"]["segments_endpoint_status"] == 403
     assert "re_test_secret_value" not in str(body)
-    assert set(body) == {"database", "database_error", "resend"}
+    assert set(body) == {"database", "database_error", "resend", "newsletter_sync"}

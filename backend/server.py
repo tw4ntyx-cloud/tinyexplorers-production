@@ -3,7 +3,7 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -21,7 +21,6 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from starlette.middleware.cors import CORSMiddleware
 
-import google_workspace
 import resend_audience
 import retention
 from email_service import (
@@ -181,6 +180,7 @@ class MockDatabase:
         self.inquiry = InMemoryCollection()
         self.admissions = InMemoryCollection()
         self.retention_runs = InMemoryCollection()
+        self.app_locks = InMemoryCollection(unique_fields=("name",))
 
 
 class DatabaseUnavailableError(RuntimeError):
@@ -217,6 +217,7 @@ class UnavailableDatabase:
         self.newsletter = _UnavailableCollection()
         self.enrollment = _UnavailableCollection()
         self.inquiry = _UnavailableCollection()
+        self.app_locks = _UnavailableCollection()
         self.admissions = _UnavailableCollection()
         self.retention_runs = _UnavailableCollection()
 
@@ -248,9 +249,12 @@ async def lifespan(_app: FastAPI):
     # startup_db / shutdown_db_client are defined below; they are looked up
     # when the app starts, not at import time.
     await startup_db()
+    tasks = [asyncio.create_task(_database_reconnect_loop()), asyncio.create_task(_newsletter_auto_sync_loop())]
     try:
         yield
     finally:
+        for task in tasks:
+            task.cancel()
         await shutdown_db_client()
 
 
@@ -278,6 +282,20 @@ db: Any = MockDatabase()
 mongo_status: str = "not_configured"
 # Error class (and server error code) from the last failed connection attempt; never the message.
 mongo_error: Optional[str] = None
+# Coarse, public cause of an unavailable database: "auth", "network", "dns" or "other".
+mongo_issue: Optional[str] = None
+
+
+def _classify_mongo_error(exc: Exception) -> str:
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if name == "OperationFailure" and getattr(exc, "code", None) in (8000, 18, 13):
+        return "auth"
+    if name == "ConfigurationError" or "dns" in text or "srv" in text:
+        return "dns"
+    if name in ("ServerSelectionTimeoutError", "NetworkTimeout", "AutoReconnect", "ConnectionFailure"):
+        return "network"
+    return "other"
 
 
 @app.exception_handler(DatabaseUnavailableError)
@@ -311,6 +329,7 @@ INDEXES = [
     ("enrollment", [("created_at", -1)], {"name": "created_at_desc"}),
     ("inquiry", [("created_at", -1)], {"name": "created_at_desc"}),
     ("admissions", [("created_at", -1)], {"name": "created_at_desc"}),
+    ("app_locks", [("name", 1)], {"unique": True, "name": "name_unique"}),
 ]
 
 
@@ -339,7 +358,7 @@ async def ensure_indexes(database: Any) -> bool:
 
 
 async def startup_db() -> None:
-    global client, db, mongo_status, mongo_error
+    global client, db, mongo_status, mongo_error, mongo_issue
 
     logger.setLevel(LOG_LEVEL)
     logger.info("Starting Tiny Explorers API in %s mode", ENVIRONMENT)
@@ -360,10 +379,13 @@ async def startup_db() -> None:
         mongo_status = "not_configured"
         return
 
+    new_client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
     try:
-        client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
-        await client.admin.command("ping")
+        await new_client.admin.command("ping")
+        client = new_client
         db = client[DB_NAME]
+        mongo_error = None
+        mongo_issue = None
         mongo_status = "connected"
         logger.info("Connected to MongoDB database %s", DB_NAME)
         await ensure_indexes(db)
@@ -377,10 +399,12 @@ async def startup_db() -> None:
             type(exc).__name__,
             exc,
         )
+        new_client.close()
         client = None
         mongo_status = "unavailable"
         code = getattr(exc, "code", None)
         mongo_error = type(exc).__name__ + (f" (code {code})" if code is not None else "")
+        mongo_issue = _classify_mongo_error(exc)
         if ENVIRONMENT == "production":
             # Never silently serve requests as if persistence worked — every
             # collection access will raise instead of appearing to succeed.
@@ -523,12 +547,17 @@ async def root() -> Dict[str, str]:
 
 
 @api_router.get("/health")
-async def health() -> Dict[str, str]:
-    return {
+async def health() -> Dict[str, Any]:
+    body: Dict[str, Any] = {
         "status": "healthy",
         "time": datetime.now(timezone.utc).isoformat(),
         "database": mongo_status,
     }
+    if mongo_status == "unavailable" and mongo_issue:
+        body["database_issue"] = mongo_issue
+    # Coarse newsletter mailing-list state only: no counts, no addresses.
+    body["newsletter_sync"] = {k: newsletter_sync_state.get(k) for k in ("status", "last_run")}
+    return body
 
 
 async def _record_resend_sync(email: str, result: str) -> None:
@@ -575,12 +604,11 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
 
     if existing:
         # Previously unsubscribed and deliberately signing up again: reactivate the same record.
-        membership_result = await google_workspace.add_subscriber_to_group(normalized_email)
         now = datetime.now(timezone.utc).isoformat()
         await db.newsletter.update_one(
             {"email": normalized_email},
             {"$set": {
-                "status": "subscribed" if membership_result in ("added", "already_member") else "pending",
+                "status": "subscribed",
                 "unsubscribe_token_hash": _token_hash(unsubscribe_token),
                 "resubscribed_at": now,
                 "updated_at": now,
@@ -590,15 +618,7 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
         await send_newsletter_welcome(normalized_email, unsubscribe_token)
         return {"success": True, "message": "Thanks for subscribing!", "id": existing.get("id")}
 
-    entry = NewsletterEntry(email=normalized_email)
-
-    # Try to add the subscriber to the Google Group right away. If Google
-    # Workspace isn't configured (no credentials yet) or the attempt fails,
-    # the record is preserved as "pending" for later retry via the admin
-    # sync endpoint — it is never discarded. See docs/google-workspace-newsletter.md.
-    membership_result = await google_workspace.add_subscriber_to_group(normalized_email)
-    if membership_result in ("added", "already_member"):
-        entry.status = "subscribed"
+    entry = NewsletterEntry(email=normalized_email, status="subscribed")
 
     doc = entry.model_dump()
     doc["created_at"] = doc["created_at"].isoformat()
@@ -641,7 +661,6 @@ async def self_unsubscribe(request: Request, payload: NewsletterSelfUnsubscribe)
     token_hash = _token_hash(payload.token)
     existing = await db.newsletter.find_one({"unsubscribe_token_hash": token_hash}, {"_id": 0})
     if existing and existing.get("status") != "unsubscribed":
-        await google_workspace.remove_subscriber_from_group(existing["email"])
         now = datetime.now(timezone.utc).isoformat()
         await db.newsletter.update_one(
             {"unsubscribe_token_hash": token_hash},
@@ -675,45 +694,20 @@ async def admin_diagnostics() -> Dict[str, Any]:
         "database": mongo_status,
         "database_error": mongo_error,
         "resend": await resend_audience.diagnose(),
+        "newsletter_sync": newsletter_sync_state,
     }
 
 
 @api_router.post("/admin/newsletter/sync", dependencies=[Depends(require_admin)])
-async def sync_pending_newsletter_subscribers() -> Dict[str, Any]:
-    """Retry Google Group membership for subscribers still marked "pending".
+async def sync_newsletter_subscribers() -> Dict[str, Any]:
+    """Bring the Resend newsletter segment in line with MongoDB (admin only).
 
-    Admin-only (same shared-secret gate as the other admin GET endpoints).
-    Safe to call repeatedly or from a future scheduled job — it only ever
-    touches records whose status is "pending" and never removes a record.
+    The backend also runs this automatically after start-up and every few hours
+    (see _newsletter_auto_sync_loop); this endpoint runs one batch on demand.
+    The old Google Group newsletter sync has been retired: Resend Contacts and
+    the "Tiny Explorers Newsletter" segment are the mailing list now.
     """
-    pending = await db.newsletter.find({"status": "pending"}, {"_id": 0}).to_list(1000)
-
-    subscribed = 0
-    still_pending = 0
-    not_configured = False
-
-    for row in pending:
-        result = await google_workspace.add_subscriber_to_group(row["email"])
-        if result in ("added", "already_member"):
-            await db.newsletter.update_one(
-                {"id": row["id"]},
-                {"$set": {"status": "subscribed", "updated_at": datetime.now(timezone.utc).isoformat()}},
-            )
-            subscribed += 1
-        else:
-            if result == "not_configured":
-                not_configured = True
-            still_pending += 1
-
-    return {
-        "success": True,
-        "checked": len(pending),
-        "subscribed": subscribed,
-        "still_pending": still_pending,
-        "google_workspace_configured": not not_configured,
-        "google_workspace_auth_mode": google_workspace.configured_auth_mode(),
-        "resend": await _sync_resend_audience(),
-    }
+    return {"success": True, "resend": await _sync_resend_audience()}
 
 
 RESEND_SYNC_PAUSE_SECONDS = float(os.environ.get("RESEND_SYNC_PAUSE_SECONDS", "0.6"))  # stays under Resend's rate limit
@@ -735,7 +729,7 @@ async def _sync_resend_audience() -> Dict[str, Any]:
        to the segment as subscribed contacts; this also migrates existing subscribers.
     2. Unsubscribed records not yet synced are marked unsubscribed in Resend.
     3. Active subscribers who unsubscribed through a Broadcast's unsubscribe link in
-       Resend are marked unsubscribed in MongoDB (and removed from the Google Group),
+       Resend are marked unsubscribed in MongoDB,
        so an unsubscribe made in Resend is never undone by this sync.
     Never deletes a record.
     """
@@ -779,7 +773,6 @@ async def _sync_resend_audience() -> Dict[str, Any]:
             summary["added_or_updated" if result == "synced" else "failed"] += 1
         elif await _resend_says_unsubscribed(email):
             now = datetime.now(timezone.utc).isoformat()
-            await google_workspace.remove_subscriber_from_group(email)
             await db.newsletter.update_one(
                 {"email": email},
                 {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "resend", "updated_at": now}},
@@ -790,22 +783,115 @@ async def _sync_resend_audience() -> Dict[str, Any]:
     return summary
 
 
+# ---------- Background jobs ----------
+DB_RECONNECT_SECONDS = float(os.environ.get("DB_RECONNECT_SECONDS", "60"))
+NEWSLETTER_SYNC_START_DELAY_SECONDS = float(os.environ.get("NEWSLETTER_SYNC_START_DELAY_SECONDS", "20"))
+NEWSLETTER_SYNC_INTERVAL_SECONDS = float(os.environ.get("NEWSLETTER_SYNC_INTERVAL_SECONDS", str(6 * 3600)))
+NEWSLETTER_SYNC_RETRY_SECONDS = float(os.environ.get("NEWSLETTER_SYNC_RETRY_SECONDS", "900"))
+NEWSLETTER_AUTO_SYNC = os.environ.get("NEWSLETTER_AUTO_SYNC", "true").strip().lower() not in ("0", "false", "no")
+
+# Coarse status of the automatic newsletter sync; "status"/"last_run" are shown on /api/health.
+newsletter_sync_state: Dict[str, Any] = {"status": "not_started", "last_run": None, "last_summary": None}
+
+
+async def _database_reconnect_loop() -> None:
+    """If MongoDB was unreachable at start-up, keep retrying instead of staying down until the next deploy."""
+    while True:
+        await asyncio.sleep(DB_RECONNECT_SECONDS)
+        if mongo_status != "unavailable":
+            continue
+        try:
+            await startup_db()
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            logger.error("MongoDB reconnect attempt failed (%s)", type(exc).__name__)
+
+
+async def _acquire_lock(name: str, seconds: float) -> Optional[str]:
+    """Best-effort cross-instance lock in MongoDB; returns a release token, or None if held elsewhere."""
+    now = datetime.now(timezone.utc)
+    until = (now + timedelta(seconds=seconds)).isoformat()
+    existing = await db.app_locks.find_one({"name": name}, {"_id": 0})
+    if existing is None:
+        try:
+            await db.app_locks.insert_one({"name": name, "until": until})
+            return until
+        except DuplicateKeyError:
+            return None
+    if existing.get("until", "") > now.isoformat():
+        return None
+    result = await db.app_locks.update_one({"name": name, "until": existing.get("until")}, {"$set": {"until": until}})
+    return until if getattr(result, "matched_count", 0) == 1 else None
+
+
+async def _release_lock(name: str, token: str) -> None:
+    await db.app_locks.update_one({"name": name, "until": token}, {"$set": {"until": datetime.now(timezone.utc).isoformat()}})
+
+
+async def run_newsletter_sync_until_done(max_batches: int = 50) -> Dict[str, Any]:
+    """Run the Resend sync in batches until nothing is left. Used by the automatic loop."""
+    now = datetime.now(timezone.utc).isoformat()
+    if not resend_audience.has_api_key():
+        newsletter_sync_state.update(status="not_configured", last_run=now)
+        return newsletter_sync_state
+    if mongo_status != "connected":
+        newsletter_sync_state.update(status="waiting_for_database", last_run=now)
+        return newsletter_sync_state
+    token = await _acquire_lock("newsletter_resend_sync", seconds=1800)
+    if token is None:
+        return newsletter_sync_state  # another instance is running it
+    totals: Dict[str, Any] = {}
+    try:
+        for _ in range(max_batches):
+            summary = await _sync_resend_audience()
+            for key, value in summary.items():
+                if isinstance(value, bool):
+                    totals[key] = value
+                elif isinstance(value, int):
+                    totals[key] = totals.get(key, 0) + value
+            if not summary.get("segment_found") or not summary.get("more_to_do"):
+                break
+    finally:
+        await _release_lock("newsletter_resend_sync", token)
+    if not totals.get("segment_found"):
+        status = "resend_access_denied" if resend_audience.last_segment_status in (401, 403) else "segment_unavailable"
+    elif totals.get("failed"):
+        status = "partial"
+    else:
+        status = "ok"
+    newsletter_sync_state.update(status=status, last_run=datetime.now(timezone.utc).isoformat(), last_summary=totals)
+    logger.info("Newsletter Resend sync finished: %s", status)
+    return newsletter_sync_state
+
+
+async def _newsletter_auto_sync_loop() -> None:
+    """Keep the Resend segment in line with MongoDB without anyone handling the admin key:
+    migrates existing subscribers after deployment, retries failed syncs and imports
+    unsubscribes made through Broadcast links."""
+    if not NEWSLETTER_AUTO_SYNC:
+        newsletter_sync_state.update(status="disabled")
+        return
+    await asyncio.sleep(NEWSLETTER_SYNC_START_DELAY_SECONDS)
+    while True:
+        try:
+            state = await run_newsletter_sync_until_done()
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            logger.error("Newsletter Resend sync crashed (%s)", type(exc).__name__)
+            newsletter_sync_state.update(status="error", last_run=datetime.now(timezone.utc).isoformat())
+            state = newsletter_sync_state
+        await asyncio.sleep(NEWSLETTER_SYNC_INTERVAL_SECONDS if state.get("status") == "ok" else NEWSLETTER_SYNC_RETRY_SECONDS)
+
+
 @api_router.post("/admin/newsletter/unsubscribe", dependencies=[Depends(require_admin)])
 async def unsubscribe_newsletter_subscriber(payload: NewsletterUnsubscribe) -> Dict[str, Any]:
-    """Mark a subscriber unsubscribed and best-effort remove them from the Google Group.
+    """Staff unsubscribe (requests received by email or phone): MongoDB first, then Resend.
 
-    Admin-only for now: there is no public unsubscribe endpoint yet. See
-    docs/google-workspace-newsletter.md for the recommended secure,
-    token-based self-service unsubscribe flow to build before exposing this
-    publicly. This endpoint exists so staff have a safe interim way to honor
-    unsubscribe requests (e.g. received by email or phone).
+    Subscribers can also unsubscribe themselves with the link in the welcome
+    email (/api/newsletter/unsubscribe) or in any Broadcast (Resend).
     """
     normalized_email = payload.email.strip().lower()
     existing = await db.newsletter.find_one({"email": normalized_email}, {"_id": 0})
     if not existing:
         raise HTTPException(status_code=404, detail="No matching subscriber found")
-
-    await google_workspace.remove_subscriber_from_group(normalized_email)
 
     now = datetime.now(timezone.utc).isoformat()
     await db.newsletter.update_one(

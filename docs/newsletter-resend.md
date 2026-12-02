@@ -8,7 +8,7 @@ _Added 2026-12-02._
 |---|---|
 | 1. Sign-up | The website form posts to `POST /api/newsletter` (unchanged). |
 | 2. Record | MongoDB `newsletter` collection stores the subscriber. **MongoDB is the authoritative record.** |
-| 3. Google Group | Unchanged: the backend still tries the Google Group (status `subscribed`, or `pending` if Workspace isn't configured). |
+| 3. Status | New sign-ups are stored as `status: subscribed`. (The old Google Group newsletter sync has been retired; older records may still say `pending`, which counts as active.) |
 | 4. Resend | Right after replying to the visitor, the backend makes the address an active contact in the Resend segment **Tiny Explorers Newsletter**. It updates an existing contact rather than creating a duplicate. |
 | 5. Welcome email | Sent once for a new or returning subscriber; never for a repeat sign-up. |
 
@@ -26,13 +26,14 @@ Each subscriber record carries:
 - after an unsubscribe: `unsubscribed_at` and `unsubscribe_source` (`admin` or `resend`);
 - after a return: `resubscribed_at`.
 
-**A Resend failure never loses a sign-up.** The record is saved first and marked `pending`, and the admin sync retries it.
+**A Resend failure never loses a sign-up.** The record is saved first, its `resend_sync_status` is marked `pending`, and the automatic sync retries it.
 
 ## Unsubscribe
 
 | Route | Effect |
 |---|---|
-| **Unsubscribe link in a Broadcast** (main route) | Resend marks the contact unsubscribed, so later Broadcasts skip it. The next admin sync copies this to MongoDB: `status: unsubscribed`, `unsubscribe_source: resend`, and removes the address from the Google Group. |
+| **Unsubscribe link in a Broadcast** (main route) | Resend marks the contact unsubscribed, so later Broadcasts skip it. The next sync copies this to MongoDB: `status: unsubscribed`, `unsubscribe_source: resend`. |
+| **Link in the welcome email** (`/unsubscribe` page) | MongoDB `status: unsubscribed`, `unsubscribe_source: link`, then the Resend contact is marked unsubscribed. |
 | **Staff** (`POST /api/admin/newsletter/unsubscribe`, admin key) | MongoDB `status: unsubscribed`, then the Resend contact is marked unsubscribed. |
 
 Records are never deleted, so the history is kept.
@@ -48,13 +49,24 @@ A repeat sign-up from an address that is still active also re-enables the Resend
 
 ## Sync and migration
 
-`POST /api/admin/newsletter/sync` (admin key only, no public route) does two jobs:
-- **Google Group:** unchanged.
-- **Resend:**
-  - finds the segment by ID, or by name, and **creates it if missing** (only this admin route can create it);
-  - adds every active subscriber not yet synced, which migrates existing subscribers;
-  - pushes unsynced unsubscribes;
-  - imports unsubscribes made in Resend.
+**The backend runs the sync automatically** about 20 seconds after each start-up (so every deployment migrates existing subscribers), then every 6 hours, retrying every 15 minutes after a failure. A lock in MongoDB (`app_locks`) makes sure only one Cloud Run instance runs it at a time. Nobody needs to handle the admin key for this.
+
+Each sync:
+- finds the segment by ID, or by name, and **creates it if missing** (only the sync can create it, never a public request);
+- adds every active subscriber not yet synced, which migrates existing subscribers;
+- pushes unsynced unsubscribes;
+- imports unsubscribes made in Resend.
+
+`/api/health` shows the coarse outcome, with no counts or addresses: `newsletter_sync.status` is one of
+- `ok`;
+- `partial` (some records failed and will be retried);
+- `resend_access_denied` (the API key lacks Contacts access: replace it with a Full access key);
+- `segment_unavailable`;
+- `waiting_for_database`;
+- `not_configured`;
+- `not_started`.
+
+`POST /api/admin/newsletter/sync` (admin key only, no public route) runs one batch on demand, and `GET /api/admin/diagnostics` shows full counts. Set `NEWSLETTER_AUTO_SYNC=false` to switch the automatic sync off.
 
 It is safe to run repeatedly. It never deletes anything, and it paces requests to stay under Resend's rate limit. Each call handles up to 100 records needing work (`RESEND_SYNC_BATCH`); call it again while the response says `more_to_do: true`.
 
@@ -84,6 +96,6 @@ The response's `resend` block reports:
 4. Keep the **unsubscribe footer**, or a link to `{{{RESEND_UNSUBSCRIBE_URL}}}`. Resend replaces it with a personal link and skips unsubscribed contacts.
 5. Preview, and send a test to a staff address.
 6. Send now, or schedule.
-7. Before each send, an administrator runs the admin sync once, so recent sign-ups and unsubscribes are current.
+7. Before sending, check that `/api/health` shows `newsletter_sync.status: ok` (it syncs automatically every 6 hours).
 
 Do not upload or add contacts by hand in Resend: only people who subscribed on the website should be in the segment.

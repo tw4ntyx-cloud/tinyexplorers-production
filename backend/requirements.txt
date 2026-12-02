@@ -6,7 +6,7 @@ starlette==1.9.0
 # Database
 motor==3.7.1
 pymongo==4.19.0
-dnspython==2.9.0
+dnspython==2.9.2
 
 # Data validation
 pydantic==2.13.4
@@ -22,10 +22,6 @@ resend==2.10.0
 
 # Rate limiting
 slowapi==0.1.10
-
-# Google Workspace Admin SDK (newsletter group membership sync — server-side only)
-google-api-python-client==2.154.0
-google-auth==2.36.0
 
 # HTTP utilities
 httpx==0.28.1
@@ -44,11 +40,6 @@ python-multipart==0.0.32
 
 # Type hints
 typing_extensions==4.15.0
-
-# Crypto (used by google-auth for service-account signing)
-cryptography==50.0.2
-cffi==2.0.0
-pycparser==2.23
 
 # Utilities
 certifi==2026.10.19

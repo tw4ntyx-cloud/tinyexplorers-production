@@ -72,7 +72,7 @@ class TestNewsletter:
         assert email.strip().lower() in emails
         for row in rows:
             assert "_id" not in row
-            assert row.get("status") == "pending"
+            assert row.get("status") == "subscribed"  # Resend sync state is tracked separately (resend_sync_status)
             assert "updated_at" in row
 
     def test_subscribe_duplicate(self, client):
