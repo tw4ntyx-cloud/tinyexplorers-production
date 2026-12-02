@@ -290,3 +290,14 @@ def test_sync_without_segment_changes_nothing(client, resend):
         summary = client.post("/api/admin/newsletter/sync", headers=ADMIN).json()["resend"]
     assert summary["segment_found"] is False
     resend["subscribe"].assert_not_awaited()
+
+
+def test_admin_diagnostics_requires_key_and_reveals_no_secrets(client, monkeypatch):
+    assert client.get("/api/admin/diagnostics").status_code == 401
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_secret_value")
+    fake = FakeResend({("GET", "/segments"): (403, {"name": "restricted_api_key"})})
+    with patch.object(resend_audience, "_request", new=fake):
+        body = client.get("/api/admin/diagnostics", headers=ADMIN).json()
+    assert body["resend"]["segments_endpoint_status"] == 403
+    assert "re_test_secret_value" not in str(body)
+    assert set(body) == {"database", "database_error", "resend"}

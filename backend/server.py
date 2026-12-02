@@ -221,6 +221,8 @@ client: Optional[AsyncIOMotorClient] = None
 db: Any = MockDatabase()
 # One of: "not_configured" (dev fallback), "connected", "unavailable" (configured but unreachable).
 mongo_status: str = "not_configured"
+# Error class (and server error code) from the last failed connection attempt; never the message.
+mongo_error: Optional[str] = None
 
 
 @app.exception_handler(DatabaseUnavailableError)
@@ -245,7 +247,7 @@ async def handle_pymongo_error(request: Request, exc: PyMongoError) -> JSONRespo
 
 @app.on_event("startup")
 async def startup_db() -> None:
-    global client, db, mongo_status
+    global client, db, mongo_status, mongo_error
 
     logger.setLevel(LOG_LEVEL)
     logger.info("Starting Tiny Explorers API in %s mode", ENVIRONMENT)
@@ -284,6 +286,8 @@ async def startup_db() -> None:
         )
         client = None
         mongo_status = "unavailable"
+        code = getattr(exc, "code", None)
+        mongo_error = type(exc).__name__ + (f" (code {code})" if code is not None else "")
         if ENVIRONMENT == "production":
             # Never silently serve requests as if persistence worked — every
             # collection access will raise instead of appearing to succeed.
@@ -503,6 +507,20 @@ async def list_newsletter() -> List[NewsletterEntry]:
                 row[field] = row.get("created_at")
         row.setdefault("status", "pending")
     return rows
+
+
+@api_router.get("/admin/diagnostics", dependencies=[Depends(require_admin)])
+async def admin_diagnostics() -> Dict[str, Any]:
+    """Admin-only operational check: database state and Resend contacts access.
+
+    Returns status names and HTTP status codes only, never secrets, hostnames
+    or raw error messages.
+    """
+    return {
+        "database": mongo_status,
+        "database_error": mongo_error,
+        "resend": await resend_audience.diagnose(),
+    }
 
 
 @api_router.post("/admin/newsletter/sync", dependencies=[Depends(require_admin)])

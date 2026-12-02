@@ -193,3 +193,24 @@ async def is_unsubscribed_in_resend(email: str) -> Optional[bool]:
     except Exception as exc:  # noqa: BLE001 - never re-raised
         _log_failure("contact lookup", exc=exc)
         return None
+
+
+async def diagnose() -> Dict[str, Any]:
+    """Can the configured key use Contacts/Segments? Status codes only (401/403 = key lacks access)."""
+    result: Dict[str, Any] = {
+        "api_key_present": has_api_key(),
+        "segment_name": segment_name(),
+        "segment_id_configured": bool(os.environ.get("RESEND_NEWSLETTER_SEGMENT_ID", "").strip()),
+    }
+    if not result["api_key_present"]:
+        return result
+    try:
+        response = await _request("GET", "/segments")
+        result["segments_endpoint_status"] = response.status_code
+        if response.status_code == 200:
+            names = [s.get("name") for s in response.json().get("data", [])]
+            result["segment_exists"] = segment_name() in names
+    except Exception as exc:  # noqa: BLE001 - never re-raised
+        result["segments_endpoint_status"] = type(exc).__name__
+    return result
+
