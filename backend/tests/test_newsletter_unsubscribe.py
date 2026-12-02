@@ -89,3 +89,13 @@ def test_admin_listing_never_exposes_token_hashes(client, welcome):
 def test_unsubscribe_is_rate_limited(client, welcome):
     codes = [client.post("/api/newsletter/unsubscribe", json={"token": "y" * 43}).status_code for _ in range(12)]
     assert 429 in codes
+
+
+def test_link_unsubscribe_is_recorded_and_pushed_to_resend(client, welcome):
+    token = _subscribe(client, welcome)
+    with patch.object(server.resend_audience, "unsubscribe_contact", new=AsyncMock(return_value="synced")) as resend_unsub:
+        client.post("/api/newsletter/unsubscribe", json={"token": token})
+    resend_unsub.assert_awaited_once_with("parent@example.com")
+    row = server.db.newsletter._documents[0]
+    assert row["unsubscribe_source"] == "link" and "unsubscribed_at" in row
+    assert row["resend_sync_status"] == "synced"

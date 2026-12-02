@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import uuid
@@ -10,7 +11,7 @@ import hashlib
 import secrets
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
@@ -21,6 +22,7 @@ from slowapi.util import get_remote_address
 from starlette.middleware.cors import CORSMiddleware
 
 import google_workspace
+import resend_audience
 import retention
 from email_service import (
     send_enrollment_admin_notification,
@@ -525,14 +527,40 @@ async def health() -> Dict[str, str]:
     }
 
 
+async def _record_resend_sync(email: str, result: str) -> None:
+    """Store the Resend sync outcome on the subscriber record (no personal data beyond the record itself)."""
+    now = datetime.now(timezone.utc).isoformat()
+    fields: Dict[str, Any] = {"resend_sync_status": "synced" if result == "synced" else "pending", "resend_last_result": result}
+    if result == "synced":
+        fields["resend_synced_at"] = now
+    await db.newsletter.update_one({"email": email}, {"$set": fields})
+
+
+async def _sync_subscriber_to_resend(email: str) -> str:
+    result = await resend_audience.subscribe_contact(email)
+    await _record_resend_sync(email, result)
+    return result
+
+
+async def _sync_unsubscribe_to_resend(email: str) -> str:
+    result = await resend_audience.unsubscribe_contact(email)
+    await _record_resend_sync(email, result)
+    return result
+
+
 @api_router.post("/newsletter", status_code=201)
 @limiter.limit("10/minute")
-async def subscribe_newsletter(request: Request, payload: NewsletterCreate) -> Dict[str, Any]:
+async def subscribe_newsletter(request: Request, payload: NewsletterCreate, background_tasks: BackgroundTasks) -> Dict[str, Any]:
     # Normalize so "Foo@Example.com " and "foo@example.com" are treated as the same subscriber.
     normalized_email = payload.email.strip().lower()
 
     existing = await db.newsletter.find_one({"email": normalized_email}, {"_id": 0})
     if existing and existing.get("status") != "unsubscribed":
+        # Repeat sign-up: no new record and no second welcome email. A deliberate
+        # sign-up is still honoured in Resend (re-enables the contact if it was
+        # unsubscribed there, or finishes an earlier failed sync). Runs after the
+        # response so a slow Resend never delays the visitor.
+        background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
         return {
             "success": True,
             "message": "You're already on our list. See you soon!",
@@ -542,17 +570,19 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate) -> D
     unsubscribe_token = secrets.token_urlsafe(32)
 
     if existing:
-        # Someone who unsubscribed is signing up again: reactivate the record.
+        # Previously unsubscribed and deliberately signing up again: reactivate the same record.
         membership_result = await google_workspace.add_subscriber_to_group(normalized_email)
-        status = "subscribed" if membership_result in ("added", "already_member") else "pending"
+        now = datetime.now(timezone.utc).isoformat()
         await db.newsletter.update_one(
             {"email": normalized_email},
             {"$set": {
-                "status": status,
+                "status": "subscribed" if membership_result in ("added", "already_member") else "pending",
                 "unsubscribe_token_hash": _token_hash(unsubscribe_token),
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "resubscribed_at": now,
+                "updated_at": now,
             }},
         )
+        background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
         await send_newsletter_welcome(normalized_email, unsubscribe_token)
         return {"success": True, "message": "Thanks for subscribing!", "id": existing.get("id")}
 
@@ -582,6 +612,9 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate) -> D
     if not getattr(result, "inserted_id", None):
         raise HTTPException(status_code=500, detail="Could not save subscription")
 
+    # The MongoDB record is saved first; the Resend sync runs after the response
+    # and a failure only marks the record for retry by the admin sync.
+    background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
     await send_newsletter_welcome(normalized_email, unsubscribe_token)
 
     return {"success": True, "message": "Thanks for subscribing!", "id": entry.id}
@@ -605,10 +638,12 @@ async def self_unsubscribe(request: Request, payload: NewsletterSelfUnsubscribe)
     existing = await db.newsletter.find_one({"unsubscribe_token_hash": token_hash}, {"_id": 0})
     if existing and existing.get("status") != "unsubscribed":
         await google_workspace.remove_subscriber_from_group(existing["email"])
+        now = datetime.now(timezone.utc).isoformat()
         await db.newsletter.update_one(
             {"unsubscribe_token_hash": token_hash},
-            {"$set": {"status": "unsubscribed", "updated_at": datetime.now(timezone.utc).isoformat()}},
+            {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "link", "updated_at": now}},
         )
+        await _sync_unsubscribe_to_resend(existing["email"])
     return UNSUBSCRIBE_REPLY
 
 
@@ -659,7 +694,82 @@ async def sync_pending_newsletter_subscribers() -> Dict[str, Any]:
         "still_pending": still_pending,
         "google_workspace_configured": not not_configured,
         "google_workspace_auth_mode": google_workspace.configured_auth_mode(),
+        "resend": await _sync_resend_audience(),
     }
+
+
+RESEND_SYNC_PAUSE_SECONDS = float(os.environ.get("RESEND_SYNC_PAUSE_SECONDS", "0.6"))  # stays under Resend's rate limit
+# Records needing a Resend call per sync request, so one request stays well
+# inside Cloud Run's request timeout. Call the endpoint again while more_to_do is true.
+RESEND_SYNC_BATCH = int(os.environ.get("RESEND_SYNC_BATCH", "100"))
+
+
+async def _resend_says_unsubscribed(email: str) -> bool:
+    unsubscribed = await resend_audience.is_unsubscribed_in_resend(email)
+    await db.newsletter.update_one({"email": email}, {"$set": {"resend_checked_at": datetime.now(timezone.utc).isoformat()}})
+    return bool(unsubscribed)
+
+
+async def _sync_resend_audience() -> Dict[str, Any]:
+    """Bring the Resend newsletter segment in line with MongoDB (the authoritative record).
+
+    1. Active subscribers (status "subscribed" or "pending") not yet synced are added
+       to the segment as subscribed contacts; this also migrates existing subscribers.
+    2. Unsubscribed records not yet synced are marked unsubscribed in Resend.
+    3. Active subscribers who unsubscribed through a Broadcast's unsubscribe link in
+       Resend are marked unsubscribed in MongoDB (and removed from the Google Group),
+       so an unsubscribe made in Resend is never undone by this sync.
+    Never deletes a record.
+    """
+    summary: Dict[str, Any] = {
+        "configured": resend_audience.has_api_key(),
+        "segment_found": False,
+        "added_or_updated": 0,
+        "unsubscribed_in_resend": 0,
+        "unsubscribes_imported_from_resend": 0,
+        "failed": 0,
+        "more_to_do": False,
+    }
+    if not summary["configured"]:
+        return summary
+    if not await resend_audience.get_segment_id(create_if_missing=True):
+        return summary
+    summary["segment_found"] = True
+
+    rows = await db.newsletter.find({}, {"_id": 0}).to_list(5000)
+    # Pending work first, then the unsubscribe check of already-synced subscribers,
+    # least recently checked first.
+    rows.sort(key=lambda r: (r.get("resend_sync_status") == "synced", r.get("resend_checked_at") or ""))
+    calls = 0
+    for row in rows:
+        if calls >= RESEND_SYNC_BATCH:
+            summary["more_to_do"] = True
+            break
+        email = row.get("email")
+        status = row.get("status", "pending")
+        synced = row.get("resend_sync_status") == "synced"
+        if not email:
+            continue
+        if status == "unsubscribed":
+            if synced:
+                continue
+            result = await _sync_unsubscribe_to_resend(email)
+            summary["unsubscribed_in_resend" if result == "synced" else "failed"] += 1
+        elif not synced:
+            result = await resend_audience.subscribe_contact(email, create_segment_if_missing=True)
+            await _record_resend_sync(email, result)
+            summary["added_or_updated" if result == "synced" else "failed"] += 1
+        elif await _resend_says_unsubscribed(email):
+            now = datetime.now(timezone.utc).isoformat()
+            await google_workspace.remove_subscriber_from_group(email)
+            await db.newsletter.update_one(
+                {"email": email},
+                {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "resend", "updated_at": now}},
+            )
+            summary["unsubscribes_imported_from_resend"] += 1
+        calls += 1
+        await asyncio.sleep(RESEND_SYNC_PAUSE_SECONDS)
+    return summary
 
 
 @api_router.post("/admin/newsletter/unsubscribe", dependencies=[Depends(require_admin)])
@@ -679,12 +789,14 @@ async def unsubscribe_newsletter_subscriber(payload: NewsletterUnsubscribe) -> D
 
     await google_workspace.remove_subscriber_from_group(normalized_email)
 
+    now = datetime.now(timezone.utc).isoformat()
     await db.newsletter.update_one(
         {"email": normalized_email},
-        {"$set": {"status": "unsubscribed", "updated_at": datetime.now(timezone.utc).isoformat()}},
+        {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "admin", "updated_at": now}},
     )
+    resend_result = await _sync_unsubscribe_to_resend(normalized_email)
 
-    return {"success": True, "status": "unsubscribed"}
+    return {"success": True, "status": "unsubscribed", "resend": resend_result}
 
 
 @api_router.post("/enrollment", status_code=201)
