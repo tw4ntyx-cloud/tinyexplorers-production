@@ -5,6 +5,13 @@ History before this file existed is summarised from `git log`.
 
 ## [Unreleased]
 
+### Launch candidate (2026-12-02)
+- `main` is now the launch candidate, reconciled from the development branch. See `docs/LAUNCH_CANDIDATE_RECONCILIATION.md` for what moved and what was kept back.
+- Newsletter: Resend Contacts/Segments with automatic sync after each deploy and every 6 hours. The Google Group newsletter sync is retired.
+- The backend retries the MongoDB connection if it was down at start-up; `/api/health` reports coarse database and newsletter states.
+- dnspython 2.9.2.
+- Kept on the dev branch, not shipped: form privacy notices (owner-pending), the enquiry outcome endpoint, the retention job, the daily summary template and the staging-only tooling.
+
 ### Fixed (2026-11-13)
 - **Accessibility: text colour contrast meets WCAG AA.** Text uses deeper "ink" shades of each brand colour (orange #C2410C, green #15803D, blue #2563EB, amber #B45309); orange buttons use dark text; decorative numerals are drawn with CSS. axe-core (WCAG 2 A/AA and best practice), 10 pages × desktop/mobile: 325 → 0. The accessibility statement is updated to match. A guard test blocks bright brand colours being used for text. Owners can still revert (Owner Review Package v2.1, Doc 01 Q11).
 

@@ -22,7 +22,6 @@ from slowapi.util import get_remote_address
 from starlette.middleware.cors import CORSMiddleware
 
 import resend_audience
-import retention
 from email_service import (
     send_enrollment_admin_notification,
     send_enrollment_confirmation,
@@ -179,7 +178,6 @@ class MockDatabase:
         self.enrollment = InMemoryCollection()
         self.inquiry = InMemoryCollection()
         self.admissions = InMemoryCollection()
-        self.retention_runs = InMemoryCollection()
         self.app_locks = InMemoryCollection(unique_fields=("name",))
 
 
@@ -219,7 +217,6 @@ class UnavailableDatabase:
         self.inquiry = _UnavailableCollection()
         self.app_locks = _UnavailableCollection()
         self.admissions = _UnavailableCollection()
-        self.retention_runs = _UnavailableCollection()
 
 
 def _is_placeholder_mongo_url(url: str) -> bool:
@@ -1046,57 +1043,6 @@ async def list_admissions() -> List[AdmissionsEntry]:
         if isinstance(row.get("created_at"), str):
             row["created_at"] = datetime.fromisoformat(row["created_at"])
     return rows
-
-
-# Enquiry outcome workflow (docs/RETENTION_DESIGN.md; Owner Review Package Doc 02).
-# Staff record what happened to each enquiry. Only "not_proceeding" can ever
-# make a record eligible for the retention clean-up; a record left at "new"
-# is never treated as a decision.
-ENQUIRY_STATUSES = ("new", "contacted", "toured", "enrolled", "not_proceeding", "keep", "legal_hold")
-
-
-class EnquiryStatusUpdate(BaseModel):
-    status: str
-
-    @model_validator(mode="after")
-    def _known_status(self) -> "EnquiryStatusUpdate":
-        if self.status not in ENQUIRY_STATUSES:
-            raise ValueError(f"status must be one of: {', '.join(ENQUIRY_STATUSES)}")
-        return self
-
-
-@api_router.post("/admin/enquiries/{kind}/{enquiry_id}/status", dependencies=[Depends(require_admin)])
-async def set_enquiry_status(kind: str, enquiry_id: str, payload: EnquiryStatusUpdate) -> Dict[str, Any]:
-    """Record an enquiry's outcome. Keeps a dated history of statuses (no personal data)."""
-    if kind not in retention.ENQUIRY_COLLECTIONS:
-        raise HTTPException(status_code=404, detail="Unknown enquiry type")
-    collection = getattr(db, kind)
-    existing = await collection.find_one({"id": enquiry_id}, {"_id": 0})
-    if not existing:
-        raise HTTPException(status_code=404, detail="Enquiry not found")
-    now = datetime.now(timezone.utc).isoformat()
-    history = list(existing.get("status_history") or [])
-    history.append({"status": payload.status, "at": now})
-    await collection.update_one(
-        {"id": enquiry_id},
-        {"$set": {"status": payload.status, "status_updated_at": now, "status_history": history}},
-    )
-    return {"success": True, "id": enquiry_id, "status": payload.status, "status_updated_at": now}
-
-
-class RetentionRunRequest(BaseModel):
-    dry_run: bool = True
-
-
-@api_router.post("/admin/retention/run", dependencies=[Depends(require_admin)])
-async def run_retention(payload: RetentionRunRequest) -> Dict[str, Any]:
-    """Report (and, only when explicitly enabled, apply) the six-month enquiry retention rule.
-
-    Dry run by default. A real run still deletes nothing unless
-    RETENTION_DELETE_ENABLED=true and records are explicitly marked as
-    non-enrolling. Not scheduled anywhere; see docs/RETENTION_DESIGN.md.
-    """
-    return await retention.run(db, dry_run=payload.dry_run)
 
 
 app.include_router(api_router)

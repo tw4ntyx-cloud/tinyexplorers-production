@@ -40,6 +40,6 @@ Set these as the host's build environment variables (e.g. Cloudflare Pages / Ver
 - `deploy-gh-pages.yml` asserts the preview paths. Retire or update it when the preview is retired.
 - Submit `https://tinyexplorersbda.com/sitemap.xml` in Google Search Console.
 
-## Private staging copy
+## Previewing a build locally
 
-`.devcontainer/start-staging.sh` builds this branch with production settings (root path, never indexed) and serves it on port 4000. The API runs in safe mode: no database, no email, no Google Workspace. It is the place to review changes before any real staging or launch.
+Build with the settings above, then serve `frontend/build` from any static server. For a production-like local check with test data, `.devcontainer/start-preview.sh` runs the site in safe mode (no database, no email).
