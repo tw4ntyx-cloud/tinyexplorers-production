@@ -1,0 +1,31 @@
+{
+  "files": {
+    "main.css": "/tinyexplorers-production/static/css/main.e4bb474a.css",
+    "main.js": "/tinyexplorers-production/static/js/main.729ef94a.js",
+    "static/media/dm-sans-latin-500-normal.woff": "/tinyexplorers-production/static/media/dm-sans-latin-500-normal.ed11bdb46a5adfbb6416.woff",
+    "static/media/dm-sans-latin-700-normal.woff": "/tinyexplorers-production/static/media/dm-sans-latin-700-normal.4572dd29358123752875.woff",
+    "static/media/dm-sans-latin-400-normal.woff": "/tinyexplorers-production/static/media/dm-sans-latin-400-normal.2c8c7be0365aecdaf260.woff",
+    "static/media/dm-sans-latin-600-normal.woff": "/tinyexplorers-production/static/media/dm-sans-latin-600-normal.eed54baa89357289df02.woff",
+    "static/media/dm-sans-latin-700-normal.woff2": "/tinyexplorers-production/static/media/dm-sans-latin-700-normal.7747fc5114170ad2f6c7.woff2",
+    "static/media/dm-sans-latin-500-normal.woff2": "/tinyexplorers-production/static/media/dm-sans-latin-500-normal.95be878c7de25e1db4c0.woff2",
+    "static/media/dm-sans-latin-400-normal.woff2": "/tinyexplorers-production/static/media/dm-sans-latin-400-normal.97def203da337e26d827.woff2",
+    "static/media/dm-sans-latin-600-normal.woff2": "/tinyexplorers-production/static/media/dm-sans-latin-600-normal.734311c3c530f3ad138e.woff2",
+    "static/media/poppins-latin-600-normal.woff": "/tinyexplorers-production/static/media/poppins-latin-600-normal.c0dcdaeaab8caa158cb9.woff",
+    "static/media/poppins-latin-400-normal.woff": "/tinyexplorers-production/static/media/poppins-latin-400-normal.1458587c0aa7cd06b82b.woff",
+    "static/media/poppins-latin-800-normal.woff": "/tinyexplorers-production/static/media/poppins-latin-800-normal.c85b4172ef8cea3d563d.woff",
+    "static/media/poppins-latin-700-normal.woff": "/tinyexplorers-production/static/media/poppins-latin-700-normal.cd04c2ad00870c9ceebf.woff",
+    "static/media/poppins-latin-500-normal.woff": "/tinyexplorers-production/static/media/poppins-latin-500-normal.eb0d4c666d17c3ab1848.woff",
+    "static/media/poppins-latin-600-normal.woff2": "/tinyexplorers-production/static/media/poppins-latin-600-normal.91145014c0350c248ed2.woff2",
+    "static/media/poppins-latin-400-normal.woff2": "/tinyexplorers-production/static/media/poppins-latin-400-normal.405055dd680fa1dcdfa2.woff2",
+    "static/media/poppins-latin-800-normal.woff2": "/tinyexplorers-production/static/media/poppins-latin-800-normal.ca6a92cea2062ebec667.woff2",
+    "static/media/poppins-latin-700-normal.woff2": "/tinyexplorers-production/static/media/poppins-latin-700-normal.d86662fe776dae29ea78.woff2",
+    "static/media/poppins-latin-500-normal.woff2": "/tinyexplorers-production/static/media/poppins-latin-500-normal.08491d3f7fe7ae88ef44.woff2",
+    "index.html": "/tinyexplorers-production/index.html",
+    "main.e4bb474a.css.map": "/tinyexplorers-production/static/css/main.e4bb474a.css.map",
+    "main.729ef94a.js.map": "/tinyexplorers-production/static/js/main.729ef94a.js.map"
+  },
+  "entrypoints": [
+    "static/css/main.e4bb474a.css",
+    "static/js/main.729ef94a.js"
+  ]
+}

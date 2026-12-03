@@ -1,0 +1,3 @@
+# Generated at build time by scripts/site-files.js. Do not edit.
+User-agent: *
+Allow: /
