@@ -35,6 +35,7 @@ Set these as the host's build environment variables (e.g. Cloudflare Pages / Ver
 | `API_PUBLIC_URL` | unchanged (Cloud Run URL) unless the API moves to its own domain |
 | `NEWSLETTER_UNSUBSCRIBE_SECRET` | leave unset (changing it breaks unsubscribe links already sent) |
 | `ADMIN_EMAIL`, `FROM_EMAIL` | unchanged: `hello@tinyexplorersbda.com` |
+| `EMAIL_ASSET_BASE_URL` | leave unset. Email images are served by the API at `{API_PUBLIC_URL}/email-assets/`, which does not change at the domain cutover (emails already sent keep working). |
 
 Changing Cloud Run variables means deploying a new revision; values are not secrets except where noted. Do not change `MONGO_URL`, `RESEND_API_KEY` or `ADMIN_API_KEY` for the cutover.
 

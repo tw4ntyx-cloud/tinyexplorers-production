@@ -42,3 +42,4 @@ backend/.venv
 
 # Policy document generator scratch output
 frontend/scripts/policy-docs/out/
+backend/email_previews/

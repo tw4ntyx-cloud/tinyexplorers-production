@@ -20,14 +20,14 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from starlette.middleware.cors import CORSMiddleware
+from starlette.staticfiles import StaticFiles
 
 import newsletter_tokens
 import resend_audience
+import email_templates
 from email_service import (
-    send_enrollment_admin_notification,
-    send_enrollment_confirmation,
-    send_generic_admin_notification,
-    send_generic_confirmation,
+    send_form_confirmation,
+    send_form_staff_notification,
     send_newsletter_welcome,
 )
 
@@ -585,6 +585,13 @@ async def _sync_unsubscribe_to_resend(email: str) -> str:
     return result
 
 
+# One neutral public reply for every successful sign-up: a new address, an address
+# that is already subscribed, and a returning subscriber all get exactly this, so
+# the form cannot be used to find out who is on the list. The welcome email is
+# sent in the background in every case, so response timing does not differ either.
+NEWSLETTER_SIGNUP_REPLY = {"success": True, "message": "Thanks for subscribing!"}
+
+
 @api_router.post("/newsletter", status_code=201)
 @limiter.limit("10/minute")
 async def subscribe_newsletter(request: Request, payload: NewsletterCreate, background_tasks: BackgroundTasks) -> Dict[str, Any]:
@@ -598,11 +605,7 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
         # unsubscribed there, or finishes an earlier failed sync). Runs after the
         # response so a slow Resend never delays the visitor.
         background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
-        return {
-            "success": True,
-            "message": "You're already on our list. See you soon!",
-            "already_subscribed": True,
-        }
+        return dict(NEWSLETTER_SIGNUP_REPLY)
 
     if existing:
         # Previously unsubscribed and deliberately signing up again on the website:
@@ -623,8 +626,8 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
             }},
         )
         background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
-        await send_newsletter_welcome(normalized_email, newsletter_tokens.make_token(subscriber_id))
-        return {"success": True, "message": "Thanks for subscribing!", "id": subscriber_id}
+        background_tasks.add_task(send_newsletter_welcome, normalized_email, newsletter_tokens.make_token(subscriber_id))
+        return dict(NEWSLETTER_SIGNUP_REPLY)
 
     entry = NewsletterEntry(email=normalized_email, status="subscribed")
 
@@ -635,20 +638,16 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
         result = await db.newsletter.insert_one(doc)
     except DuplicateKeyError:
         # A concurrent request for the same address won the race.
-        return {
-            "success": True,
-            "message": "You're already on our list. See you soon!",
-            "already_subscribed": True,
-        }
+        return dict(NEWSLETTER_SIGNUP_REPLY)
     if not getattr(result, "inserted_id", None):
         raise HTTPException(status_code=500, detail="Could not save subscription")
 
     # The MongoDB record is saved first; the Resend sync runs after the response
     # and a failure only marks the record for retry by the admin sync.
     background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
-    await send_newsletter_welcome(normalized_email, newsletter_tokens.make_token(entry.id))
+    background_tasks.add_task(send_newsletter_welcome, normalized_email, newsletter_tokens.make_token(entry.id))
 
-    return {"success": True, "message": "Thanks for subscribing!", "id": entry.id}
+    return dict(NEWSLETTER_SIGNUP_REPLY)
 
 
 UNSUBSCRIBE_MESSAGES = {
@@ -987,22 +986,8 @@ async def submit_enrollment(request: Request, payload: EnrollmentCreate) -> Dict
     if not getattr(result, "inserted_id", None):
         raise HTTPException(status_code=500, detail="Could not save inquiry")
 
-    await send_enrollment_confirmation(
-        parent_email=payload.email,
-        parent_name=payload.parent_name,
-        inquiry_id=entry.id,
-        program=payload.program,
-    )
-
-    await send_enrollment_admin_notification(
-        parent_name=payload.parent_name,
-        parent_email=payload.email,
-        phone=payload.phone or "Not provided",
-        child_age=payload.child_age,
-        program=payload.program,
-        inquiry_id=entry.id,
-        submitted_at=entry.created_at.strftime("%Y-%m-%d %H:%M UTC"),
-    )
+    await send_form_confirmation("enrollment", doc)
+    await send_form_staff_notification("enrollment", doc, entry.id)
 
     return {
         "success": True,
@@ -1031,27 +1016,8 @@ async def submit_inquiry(request: Request, payload: InquiryCreate) -> Dict[str, 
     if not getattr(result, "inserted_id", None):
         raise HTTPException(status_code=500, detail="Could not save inquiry")
 
-    await send_generic_confirmation(
-        parent_email=payload.email,
-        parent_name=payload.parent_name,
-        reference_id=entry.id,
-        context_label="inquiry",
-    )
-
-    await send_generic_admin_notification(
-        subject_line=f"New General Inquiry: {payload.parent_name}",
-        heading="New General Inquiry",
-        fields={
-            "Parent Name": payload.parent_name,
-            "Email": payload.email,
-            "Phone": payload.phone,
-            "Child Age": payload.child_age,
-            "Preferred Contact": payload.contact_method,
-            "Message": payload.message,
-            "Submitted": entry.created_at.strftime("%Y-%m-%d %H:%M UTC"),
-        },
-        reference_id=entry.id,
-    )
+    await send_form_confirmation("inquiry", doc)
+    await send_form_staff_notification("inquiry", doc, entry.id)
 
     return {
         "success": True,
@@ -1080,30 +1046,8 @@ async def submit_admissions(request: Request, payload: AdmissionsCreate) -> Dict
     if not getattr(result, "inserted_id", None):
         raise HTTPException(status_code=500, detail="Could not save admissions request")
 
-    await send_generic_confirmation(
-        parent_email=payload.email,
-        parent_name=payload.parent_name,
-        reference_id=entry.id,
-        context_label="admissions request",
-    )
-
-    await send_generic_admin_notification(
-        subject_line=f"New Admissions Request: {payload.parent_name}",
-        heading="New Admissions Request",
-        fields={
-            "Parent Name": payload.parent_name,
-            "Email": payload.email,
-            "Preferred Contact": payload.connect,
-            "Child Name": payload.child_name,
-            "Child Age": payload.child_age,
-            "Start Timing": payload.start_timing,
-            "What Matters Most": payload.child_focus,
-            "Program": payload.program,
-            "Next Step Interest": payload.interest,
-            "Submitted": entry.created_at.strftime("%Y-%m-%d %H:%M UTC"),
-        },
-        reference_id=entry.id,
-    )
+    await send_form_confirmation("admissions", doc)
+    await send_form_staff_notification("admissions", doc, entry.id)
 
     return {
         "success": True,
@@ -1122,6 +1066,12 @@ async def list_admissions() -> List[AdmissionsEntry]:
 
 
 app.include_router(api_router)
+
+# Public, read-only images for the automated emails (logo, icons, decorations).
+# Email clients can only show images from a public https URL; serving them from
+# the API keeps that URL stable across the website's domain cutover. Only the
+# files in email_templates/assets/ are reachable (no directory listing).
+app.mount("/email-assets", StaticFiles(directory=str(email_templates.ASSETS_DIR)), name="email-assets")
 
 app.add_middleware(
     CORSMiddleware,

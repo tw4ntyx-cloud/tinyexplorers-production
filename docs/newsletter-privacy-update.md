@@ -2,6 +2,8 @@
 
 **APPROVED by the owner on 2026-10-19 and merged** into the website privacy policy (`frontend/src/data/policies.js`) and `docs/policies/privacy-confidentiality-policy.md`, with the contact address set to `hello@tinyexplorersbda.com`. The downloadable PDF/DOCX versions still need regenerating. Kept below for history.
 
+**Superseded on 2026-12-03:** the Google Group wording below is out of date (the newsletter moved to Resend). The live policy now reads: "To deliver the newsletter, subscriber email addresses are stored with Resend, our email delivery provider, which processes them on our behalf. You can unsubscribe at any time using the link in any newsletter email, or by emailing hello@tinyexplorersbda.com."
+
 This is a proposed addition to `docs/policies/privacy-confidentiality-policy.md`
 covering the newsletter signup feature. It is **not** legal advice and has
 **not** been applied to the approved policy — a human (ideally with legal

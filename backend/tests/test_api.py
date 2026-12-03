@@ -62,7 +62,7 @@ class TestNewsletter:
         assert r.status_code == 201
         data = r.json()
         assert data["success"] is True
-        assert "id" in data
+        assert "id" not in data  # neutral reply: nothing that identifies a subscriber record
         # Verify list excludes _id
         lst = admin_client.get(f"{BASE_URL}/api/newsletter")
         assert lst.status_code == 200
@@ -80,10 +80,10 @@ class TestNewsletter:
         r1 = client.post(f"{BASE_URL}/api/newsletter", json={"email": email})
         assert r1.status_code == 201
         r2 = client.post(f"{BASE_URL}/api/newsletter", json={"email": email})
-        # endpoint returns success but flagged
-        assert r2.status_code in (200, 201)
-        data = r2.json()
-        assert data.get("already_subscribed") is True
+        # Same neutral reply as a new sign-up: no subscriber enumeration.
+        assert r2.status_code == r1.status_code
+        assert r2.json() == r1.json()
+        assert "already_subscribed" not in r2.json()
 
     def test_subscribe_duplicate_case_insensitive(self, client):
         # "Foo@Example.com" and "foo@example.com " should be treated as the same subscriber.
@@ -91,8 +91,8 @@ class TestNewsletter:
         r1 = client.post(f"{BASE_URL}/api/newsletter", json={"email": f"{base}@Example.com"})
         assert r1.status_code == 201
         r2 = client.post(f"{BASE_URL}/api/newsletter", json={"email": f" {base}@example.com "})
-        assert r2.status_code in (200, 201)
-        assert r2.json().get("already_subscribed") is True
+        assert r2.status_code == r1.status_code
+        assert r2.json() == r1.json()
 
     def test_subscribe_invalid_email(self, client):
         r = client.post(f"{BASE_URL}/api/newsletter", json={"email": "not-an-email"})

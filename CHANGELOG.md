@@ -5,6 +5,14 @@ History before this file existed is summarised from `git log`.
 
 ## [Unreleased]
 
+### Final pre-launch implementation (2026-12-03)
+- **Approved email designs implemented.** The seven automated emails (newsletter welcome; enrollment, general inquiry and admissions confirmations for families and notifications for staff) now use the approved Claude Design email system: table-based, inline-styled, 600px, mobile-responsive, with HTML and plain-text parts. Code: `backend/email_templates/`. Staff notifications have Reply-To set to the family. Only real form fields are shown; empty rows disappear; all input is escaped. No response-time promise. Times are in Bermuda local time (`tzdata` added).
+- Email images are served by the API at `/email-assets/` (stable across the domain cutover; no third-party host).
+- Dev-only preview renderer: `backend/scripts/render_email_previews.py` (synthetic data, never sends).
+- **Newsletter sign-up no longer reveals who is subscribed:** new, already-subscribed and returning addresses get the same reply; the footer always shows the same success message. Still no duplicate records and no second welcome email; returning subscribers are still reactivated.
+- **Privacy policy:** the outdated Google Group newsletter wording is replaced with the approved Resend wording.
+- Docs: `docs/email-design-system.md`; `EMAIL_ASSET_BASE_URL` in `backend/.env.example` and `docs/deployment/LAUNCH_SETTINGS.md` (leave unset).
+
 ### Final pre-launch engineering pass (2026-12-03)
 - **Newsletter unsubscribe, rebuilt.** Signed links (`v1.<id>.<HMAC>`, key derived from the existing admin key; no new secret, no admin key in the browser), stable across resubscription; legacy hashed tokens still work. Read-only status check before a one-click confirm, so mail scanners cannot unsubscribe anyone. Friendly "already unsubscribed" on repeat; friendly message for invalid or edited links. RFC 8058 one-click `List-Unsubscribe` headers. If Resend is down the unsubscribe still counts and is retried.
 - **The sync never resurrects an opt-out.** Before adding an unsynced subscriber it checks Resend and imports an unsubscribe made there; only a deliberate website sign-up reactivates (`reactivation_pending`).

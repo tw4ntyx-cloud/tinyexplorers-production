@@ -44,3 +44,4 @@ typing_extensions==4.15.0
 # Utilities
 certifi==2026.10.19
 six==1.17.0
+tzdata==2026.4

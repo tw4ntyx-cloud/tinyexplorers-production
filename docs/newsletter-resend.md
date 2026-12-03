@@ -11,6 +11,7 @@ _Added 2026-12-02. Signed unsubscribe links and one-click unsubscribe added 2026
 | 3. Status | New sign-ups are stored as `status: subscribed`. (The old Google Group newsletter sync has been retired; older records may still say `pending`, which counts as active.) |
 | 4. Resend | Right after replying to the visitor, the backend makes the address an active contact in the Resend segment **Tiny Explorers Newsletter**. It updates an existing contact rather than creating a duplicate. |
 | 5. Welcome email | Sent once for a new or returning subscriber; never for a repeat sign-up. |
+| 6. Public reply | Always the same neutral `{"success": true, "message": "Thanks for subscribing!"}` (HTTP 201), whether the address is new, already subscribed or returning, so the form cannot be used to find out who is on the list. |
 
 Resend replaced "Audiences" with **Contacts** and **Segments** in November 2025, and the Audiences API is deprecated:
 - a contact is a global record keyed by email address;

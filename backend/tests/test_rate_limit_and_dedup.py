@@ -104,7 +104,8 @@ def test_concurrent_duplicate_signups_store_one_record():
 
     assert all(r.status_code in (200, 201) for r in responses)
     assert all(r.json()["success"] for r in responses)
-    assert sum(1 for r in responses if r.json().get("already_subscribed")) == 2
+    # Winner and losers of the race get the same neutral reply (no enumeration).
+    assert len({tuple(sorted(r.json().items())) for r in responses}) == 1
     rows = asyncio.run(server.db.newsletter.find({}).to_list(10))
     assert [row["email"] for row in rows] == ["race@example.com"]
 

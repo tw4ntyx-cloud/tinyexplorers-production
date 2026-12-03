@@ -141,7 +141,7 @@ Options:
 
 ## D. Privacy policy requirements
 
-The site collects names, emails, phone numbers, child names and ages, and free-text notes about children's needs (admissions, inquiry, enrollment and newsletter forms). It stores them in MongoDB Atlas and sends them by email via Resend; newsletter addresses also go to a Google Group.
+The site collects names, emails, phone numbers, child names and ages, and free-text notes about children's needs (admissions, inquiry, enrollment and newsletter forms). It stores them in MongoDB Atlas and sends them by email via Resend; newsletter addresses are also stored with Resend, the email delivery provider (the Google Group is no longer used).
 
 Owner and legal decisions needed:
 - Approve and merge the newsletter section (`docs/newsletter-privacy-update.md`; its 4 open questions are listed there).

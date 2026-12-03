@@ -30,9 +30,9 @@ _Added 2026-10-19 (approved by the owner; source: docs/newsletter-privacy-update
 
 **Where it is stored:** Subscription requests are stored securely in our database. Access is restricted to authorised Tiny Explorers staff and is never publicly viewable or searchable.
 
-**Google Workspace processing:** To deliver the newsletter, approved subscriber email addresses are added to our internal "Tiny Explorers Newsletter" Google Group (newsletter@tinyexplorersbda.com), managed through Google Workspace. Google processes this data as our service provider, under Google Workspace's own data processing terms.
+**Newsletter delivery:** To deliver the newsletter, subscriber email addresses are stored with Resend, our email delivery provider, which processes them on our behalf. You can unsubscribe at any time using the link in any newsletter email, or by emailing hello@tinyexplorersbda.com.
 
-**Withdrawing consent / unsubscribing:** You may ask to be removed from the newsletter at any time by contacting us at hello@tinyexplorersbda.com. Once we process your request, your email address will be marked unsubscribed in our records and removed from the Google Group, and you will not receive further newsletter emails.
+**Withdrawing consent / unsubscribing:** You may ask to be removed from the newsletter at any time by contacting us at hello@tinyexplorersbda.com. Once we process your request, your email address will be marked unsubscribed in our records, and you will not receive further newsletter emails.
 
 **Retention:** We retain newsletter subscription records for as long as you remain subscribed. If you unsubscribe, we retain a minimal record (email address and unsubscribed status) only as needed to ensure we do not re-add you in error; you may request full deletion of this record by contacting us.
 

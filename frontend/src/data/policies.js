@@ -751,11 +751,11 @@ export const PARENT_POLICIES = [
           },
           {
             "type": "paragraph",
-            "text": "Google Workspace processing: To deliver the newsletter, approved subscriber email addresses are added to our internal \"Tiny Explorers Newsletter\" Google Group (newsletter@tinyexplorersbda.com), managed through Google Workspace. Google processes this data as our service provider, under Google Workspace's own data processing terms."
+            "text": "Newsletter delivery: To deliver the newsletter, subscriber email addresses are stored with Resend, our email delivery provider, which processes them on our behalf. You can unsubscribe at any time using the link in any newsletter email, or by emailing hello@tinyexplorersbda.com."
           },
           {
             "type": "paragraph",
-            "text": "Withdrawing consent / unsubscribing: You may ask to be removed from the newsletter at any time by contacting us at hello@tinyexplorersbda.com. Once we process your request, your email address will be marked unsubscribed in our records and removed from the Google Group, and you will not receive further newsletter emails."
+            "text": "Withdrawing consent / unsubscribing: You may ask to be removed from the newsletter at any time by contacting us at hello@tinyexplorersbda.com. Once we process your request, your email address will be marked unsubscribed in our records, and you will not receive further newsletter emails."
           },
           {
             "type": "paragraph",

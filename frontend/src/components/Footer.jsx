@@ -54,7 +54,7 @@ export default function Footer({ onEnroll }) {
   const openTour = useTour();
   const [email, setEmail] = useState("");
   const [error, setError] = useState("");
-  // status: idle | loading | success | duplicate | error
+  // status: idle | loading | success | error
   const [status, setStatus] = useState("idle");
   const [statusMessage, setStatusMessage] = useState("");
   const submittingRef = useRef(false);
@@ -81,16 +81,10 @@ export default function Footer({ onEnroll }) {
     submittingRef.current = true;
     setStatus("loading");
     try {
-      const { data } = await api.post("/newsletter", { email: normalized });
-      if (data?.already_subscribed) {
-        setStatus("duplicate");
-        setStatusMessage(
-          data.message || "You're already on our list — thanks for being part of the Tiny Explorers community!"
-        );
-      } else {
-        setStatus("success");
-        setStatusMessage("You're on the list! Thanks for subscribing to Tiny Explorers updates.");
-      }
+      // The API answers new and existing subscribers identically (no enumeration).
+      await api.post("/newsletter", { email: normalized });
+      setStatus("success");
+      setStatusMessage("You're on the list! Thanks for subscribing to Tiny Explorers updates.");
       setEmail("");
     } catch (err) {
       setStatus("error");
@@ -105,7 +99,7 @@ export default function Footer({ onEnroll }) {
   };
 
   const isLoading = status === "loading";
-  const isSubscribed = status === "success" || status === "duplicate";
+  const isSubscribed = status === "success";
 
   return (
     <footer

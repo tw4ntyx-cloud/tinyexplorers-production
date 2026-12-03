@@ -69,9 +69,10 @@ def test_new_subscriber_is_saved_then_synced(client, resend):
 
 
 def test_duplicate_subscriber_creates_no_record_and_no_second_welcome(client, resend):
-    client.post("/api/newsletter", json={"email": "parent@example.com"})
+    first = client.post("/api/newsletter", json={"email": "parent@example.com"})
     r = client.post("/api/newsletter", json={"email": "PARENT@example.com"})
-    assert r.status_code == 201 and r.json()["already_subscribed"] is True
+    # Same public response as a new sign-up: the API never reveals who is subscribed.
+    assert r.status_code == first.status_code == 201 and r.json() == first.json()
     assert len(_rows()) == 1
     assert resend["welcome"].await_count == 1
     # The repeat sign-up re-syncs the same contact (idempotent), it never creates a second one.
@@ -119,6 +120,20 @@ def test_resubscribe_reactivates_the_same_record_and_resend_contact(client, rese
     assert row["status"] == "subscribed" and "resubscribed_at" in row
     assert resend["subscribe"].await_count == 2  # initial + resubscribe
     assert resend["welcome"].await_count == 2
+
+
+def test_signup_reply_is_identical_for_new_active_and_returning_subscribers(client, resend):
+    """No enumeration: the public reply never reveals whether an address was already on the list."""
+    new = client.post("/api/newsletter", json={"email": "parent@example.com"})
+    active = client.post("/api/newsletter", json={"email": " Parent@Example.com"})
+    client.post("/api/admin/newsletter/unsubscribe", json={"email": "parent@example.com"}, headers=ADMIN)
+    returning = client.post("/api/newsletter", json={"email": "parent@example.com"})
+    assert new.status_code == active.status_code == returning.status_code == 201
+    assert new.json() == active.json() == returning.json() == {"success": True, "message": "Thanks for subscribing!"}
+    assert len(_rows()) == 1 and _rows()[0]["status"] == "subscribed"  # one record, reactivated
+    assert resend["welcome"].await_count == 2  # new + returning; never for the already-active repeat
+    welcomed = [c.args[0] for c in resend["welcome"].await_args_list]
+    assert welcomed == ["parent@example.com", "parent@example.com"]  # canonical address
 
 
 def test_sync_migrates_existing_subscribers_and_respects_unsubscribes(client, resend):
@@ -322,10 +337,11 @@ def test_welcome_email_has_visible_unsubscribe_text_part_and_one_click_headers()
     import email_service
     content = email_service.newsletter_welcome_content("v1.abc-123.SIG")
     assert "Unsubscribe</a>" in content["html"] and "/unsubscribe?token=v1.abc-123.SIG" in content["html"]
-    assert "Unsubscribe at any time: " in content["text"] and "/unsubscribe?token=v1.abc-123.SIG" in content["text"]
+    assert "Unsubscribe: " in content["text"] and "/unsubscribe?token=v1.abc-123.SIG" in content["text"]
     assert content["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
     assert "/api/newsletter/unsubscribe/one-click?token=v1.abc-123.SIG" in content["headers"]["List-Unsubscribe"]
     assert "mailto:hello@tinyexplorersbda.com" in content["headers"]["List-Unsubscribe"]
-    for banned in ("tinyexplorers.bm", "441", "<script", "@media"):
+    # (The approved design uses an @media block for mobile; no scripts, ever.)
+    for banned in ("tinyexplorers.bm", "441", "<script"):
         assert banned not in content["html"]
     assert "Where Learning Blossoms, and Adventures Begin." in content["html"]
