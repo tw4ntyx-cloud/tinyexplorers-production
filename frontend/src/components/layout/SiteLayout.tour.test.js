@@ -1,5 +1,4 @@
-import React from "react";
-import { act } from "react-dom/test-utils";
+import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { HelmetProvider } from "react-helmet-async";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -16,7 +15,7 @@ function renderWithRoute(initialPath = "/", element = <Home />) {
   act(() => {
     root.render(
       <HelmetProvider>
-        <MemoryRouter initialEntries={[initialPath]}>
+        <MemoryRouter initialEntries={[initialPath]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
           <Routes>
             <Route element={<SiteLayout />}>
               <Route path="/" element={element} />

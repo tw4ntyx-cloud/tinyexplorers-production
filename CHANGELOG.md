@@ -5,6 +5,14 @@ History before this file existed is summarised from `git log`.
 
 ## [Unreleased]
 
+### Final pre-launch engineering pass (2026-12-03)
+- **Newsletter unsubscribe, rebuilt.** Signed links (`v1.<id>.<HMAC>`, key derived from the existing admin key; no new secret, no admin key in the browser), stable across resubscription; legacy hashed tokens still work. Read-only status check before a one-click confirm, so mail scanners cannot unsubscribe anyone. Friendly "already unsubscribed" on repeat; friendly message for invalid or edited links. RFC 8058 one-click `List-Unsubscribe` headers. If Resend is down the unsubscribe still counts and is retried.
+- **The sync never resurrects an opt-out.** Before adding an unsynced subscriber it checks Resend and imports an unsubscribe made there; only a deliberate website sign-up reactivates (`reactivation_pending`).
+- **Welcome email redesigned:** branded, table-based HTML that works in mail apps, a plain-text part, the tagline, a visible unsubscribe link and `hello@tinyexplorersbda.com`. Email subjects are stripped of line breaks.
+- New `/unsubscribe` page states: checking, ready, done, already, invalid, error.
+- React Router v7 future flags enabled (removes console deprecation warnings); frontend tests run without act()/deprecation warnings.
+- Docs: `docs/newsletter-resend.md`, `docs/deployment/LAUNCH_SETTINGS.md`, `backend/.env.example` (`API_PUBLIC_URL`, `NEWSLETTER_UNSUBSCRIBE_SECRET`).
+
 ### Launch candidate (2026-12-02)
 - `main` is now the launch candidate, reconciled from the development branch. See `docs/LAUNCH_CANDIDATE_RECONCILIATION.md` for what moved and what was kept back.
 - Newsletter: Resend Contacts/Segments with automatic sync after each deploy and every 6 hours. The Google Group newsletter sync is retired.

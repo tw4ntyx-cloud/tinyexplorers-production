@@ -30,14 +30,20 @@ Set these as the host's build environment variables (e.g. Cloudflare Pages / Ver
 
 | Variable | Launch value |
 |---|---|
-| `WEBSITE_URL` | `https://tinyexplorersbda.com` (used in email links, including the newsletter unsubscribe link) |
-| `CORS_ORIGINS` | `https://tinyexplorersbda.com` (plus `https://www.tinyexplorersbda.com` if used) |
+| `WEBSITE_URL` | `https://tinyexplorersbda.com` (used in email links, including the newsletter `/unsubscribe` link) |
+| `CORS_ORIGINS` | `https://tinyexplorersbda.com` (plus `https://www.tinyexplorersbda.com` if used). Keep the GitHub Pages origin too until the preview is retired. |
+| `API_PUBLIC_URL` | unchanged (Cloud Run URL) unless the API moves to its own domain |
+| `NEWSLETTER_UNSUBSCRIBE_SECRET` | leave unset (changing it breaks unsubscribe links already sent) |
+| `ADMIN_EMAIL`, `FROM_EMAIL` | unchanged: `hello@tinyexplorersbda.com` |
+
+Changing Cloud Run variables means deploying a new revision; values are not secrets except where noted. Do not change `MONGO_URL`, `RESEND_API_KEY` or `ADMIN_API_KEY` for the cutover.
 
 ## Still manual at launch
 
 - DNS and HTTPS for the domain at the chosen host.
 - Single-page-app rewrites: on Cloudflare Pages or Vercel, use the host's rewrite rule (`frontend/vercel.json` already has one). `404.html` is only needed on GitHub Pages.
 - `deploy-gh-pages.yml` asserts the preview paths. Retire or update it when the preview is retired.
+- **Welcome emails sent before launch link to the preview's `/unsubscribe` page.** Keep the preview online, or make its URLs redirect to the same path (with the query string) on `tinyexplorersbda.com`, so those links keep working. Check one by hand after cutover. (Broadcast links are Resend's, and the one-click header goes to the API, so neither depends on the website domain.)
 - Submit `https://tinyexplorersbda.com/sitemap.xml` in Google Search Console.
 
 ## Previewing a build locally

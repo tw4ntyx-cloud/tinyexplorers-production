@@ -38,13 +38,16 @@ import NotFound from "@/pages/NotFound";
  * tree shows a recoverable screen instead of a blank white page.
  */
 
+// Opt in to React Router v7 behaviour now (no splat routes with relative links here).
+const ROUTER_FUTURE = { v7_startTransition: true, v7_relativeSplatPath: true };
+
 export default function App() {
   const basename = process.env.PUBLIC_URL || "/";
 
   return (
     <ErrorBoundary>
       <HelmetProvider>
-        <BrowserRouter basename={basename}>
+        <BrowserRouter basename={basename} future={ROUTER_FUTURE}>
           <Routes>
             <Route element={<SiteLayout />}>
               <Route path="/" element={<Home />} />

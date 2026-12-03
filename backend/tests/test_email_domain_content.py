@@ -115,6 +115,9 @@ class TestNewsletterWelcomeEmail:
     def test_uses_configured_website_url_no_invalid_domain(self):
         html = _captured_html(email_service.EmailService.send_newsletter_welcome, email="subscriber@example.com")
         assert "tinyexplorers.bm" not in html.lower()
-        # Footer must not print the raw staging/website URL as visible text
-        assert TEST_WEBSITE_URL not in html
+        # Links may point at the website, but the raw staging/website URL must not
+        # be printed as visible text.
+        import re
+        visible = re.sub(r"<[^>]+>", " ", re.sub(r"<head>.*?</head>", "", html, flags=re.S))
+        assert TEST_WEBSITE_URL not in visible
         assert "Tiny Explorers Bermuda Ltd." in html

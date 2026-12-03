@@ -1,6 +1,6 @@
 # Newsletter mailing list (MongoDB + Resend)
 
-_Added 2026-12-02._
+_Added 2026-12-02. Signed unsubscribe links and one-click unsubscribe added 2026-12-03._
 
 ## How it works
 
@@ -23,8 +23,8 @@ Each subscriber record carries:
 - `resend_sync_status`: `synced` or `pending`;
 - `resend_last_result`: `synced`, `failed` or `not_configured`;
 - `resend_synced_at`;
-- after an unsubscribe: `unsubscribed_at` and `unsubscribe_source` (`admin` or `resend`);
-- after a return: `resubscribed_at`.
+- after an unsubscribe: `unsubscribed_at` and `unsubscribe_source` (`link`, `one_click`, `admin` or `resend`);
+- after a return: `resubscribed_at`, and `reactivation_pending: true` until Resend has been told about the return.
 
 **A Resend failure never loses a sign-up.** The record is saved first, its `resend_sync_status` is marked `pending`, and the automatic sync retries it.
 
@@ -32,20 +32,42 @@ Each subscriber record carries:
 
 | Route | Effect |
 |---|---|
-| **Unsubscribe link in a Broadcast** (main route) | Resend marks the contact unsubscribed, so later Broadcasts skip it. The next sync copies this to MongoDB: `status: unsubscribed`, `unsubscribe_source: resend`. |
-| **Link in the welcome email** (`/unsubscribe` page) | MongoDB `status: unsubscribed`, `unsubscribe_source: link`, then the Resend contact is marked unsubscribed. |
+| **Unsubscribe link in a Broadcast** (main route for newsletters) | Resend's own link. Resend marks the contact unsubscribed, so later Broadcasts skip it. The next sync copies this to MongoDB: `status: unsubscribed`, `unsubscribe_source: resend`. |
+| **Link in the welcome email** → website `/unsubscribe?token=…` | The page checks the link (read-only), then asks for one click. MongoDB `status: unsubscribed`, `unsubscribe_source: link`, then the Resend contact is marked unsubscribed. |
+| **One-click from the mail app** (`List-Unsubscribe` header, RFC 8058) | Gmail/Apple Mail "Unsubscribe" button posts to `POST /api/newsletter/unsubscribe/one-click?token=…` on the API. Same effect, `unsubscribe_source: one_click`. |
 | **Staff** (`POST /api/admin/newsletter/unsubscribe`, admin key) | MongoDB `status: unsubscribed`, then the Resend contact is marked unsubscribed. |
 
 Records are never deleted, so the history is kept.
 
+### Signed links (no admin key, no email address)
+
+The welcome email's link carries a token `v1.<subscriber id>.<signature>`. The signature is an HMAC-SHA256 of the record id, made with a server-side key (`backend/newsletter_tokens.py`):
+- the key is `NEWSLETTER_UNSUBSCRIBE_SECRET` if set, otherwise derived one-way from the existing `ADMIN_API_KEY`, so **production needs no new secret** and the admin key itself never appears in a link or the browser;
+- a token contains no email address; an edited or forged token fails the signature check (constant-time compare);
+- links are stable: every link ever sent to a subscriber keeps working, including after they resubscribe;
+- rotating `ADMIN_API_KEY` (or setting/changing `NEWSLETTER_UNSUBSCRIBE_SECRET`) invalidates links already sent. People can still use Resend's Broadcast link, their mail app's button, or email `hello@tinyexplorersbda.com`;
+- tokens issued before 2026-12-03 (random, stored only as a SHA-256 hash) are still accepted.
+
+Public endpoints (rate limited, no admin key):
+
+| Endpoint | Purpose | Reply |
+|---|---|---|
+| `GET /api/newsletter/unsubscribe?token=` | Read-only check used by the page before showing the button | `{"status": "subscribed" \| "unsubscribed" \| "invalid"}` |
+| `POST /api/newsletter/unsubscribe` `{"token"}` | Unsubscribe (idempotent) | `status`: `unsubscribed`, `already_unsubscribed` or `invalid` |
+| `POST /api/newsletter/unsubscribe/one-click?token=` | RFC 8058 one-click from mail apps | 200, or 400 for an invalid token |
+
+Replies never contain an email address. Distinguishing a valid from an invalid token is safe because a token cannot be guessed and does not identify anyone. The page needs a click (not just a visit) so that email security scanners, which open links automatically, cannot unsubscribe anyone.
+
+If Resend is unreachable at that moment, the unsubscribe still counts in MongoDB (`resend_sync_status: pending`). A repeat click or the automatic sync pushes it to Resend.
+
 ## Resubscribe
 
-If someone who unsubscribed signs up again on the website:
-- the same MongoDB record becomes active again (`resubscribed_at`);
-- their Resend contact is set back to subscribed;
+If someone who unsubscribed signs up again on the website form:
+- the same MongoDB record becomes active again (`resubscribed_at`, `reactivation_pending: true`);
+- their Resend contact is set back to subscribed (then `reactivation_pending: false`);
 - one welcome email is sent.
 
-A repeat sign-up from an address that is still active also re-enables the Resend contact. A deliberate sign-up always wins over an older unsubscribe.
+**Only a deliberate sign-up on the website reactivates a contact.** The background sync never does: before adding an unsynced active subscriber it checks Resend, and if that person unsubscribed in Resend (for example from a Broadcast) it records the opt-out in MongoDB instead (`unsubscribe_source: resend`). The one exception is a record with `reactivation_pending: true`, i.e. a website re-sign-up whose immediate Resend update failed.
 
 ## Sync and migration
 
@@ -55,7 +77,7 @@ Each sync:
 - finds the segment by ID, or by name, and **creates it if missing** (only the sync can create it, never a public request);
 - adds every active subscriber not yet synced, which migrates existing subscribers;
 - pushes unsynced unsubscribes;
-- imports unsubscribes made in Resend.
+- imports unsubscribes made in Resend (and never reactivates them, see above).
 
 `/api/health` shows the coarse outcome, with no counts or addresses: `newsletter_sync.status` is one of
 - `ok`;
@@ -87,6 +109,9 @@ The response's `resend` block reports:
 | `RESEND_API_KEY` | Existing. Must be a **Full access** key: a "Sending access" key cannot manage contacts. | Yes |
 | `RESEND_NEWSLETTER_SEGMENT_ID` | Optional. The segment's ID from the Resend dashboard. | No |
 | `RESEND_NEWSLETTER_SEGMENT_NAME` | Optional; default `Tiny Explorers Newsletter` | No |
+| `WEBSITE_URL` | Website origin + base path used for the `/unsubscribe` link and other email links. Default: the GitHub Pages preview. At launch: `https://tinyexplorersbda.com` | No |
+| `API_PUBLIC_URL` | Public API URL used for the one-click unsubscribe header. Default: the current Cloud Run URL | No |
+| `NEWSLETTER_UNSUBSCRIBE_SECRET` | Optional. Leave unset to derive the link key from `ADMIN_API_KEY`. Setting it later invalidates links already sent | Yes |
 
 ## Sending a newsletter (staff)
 

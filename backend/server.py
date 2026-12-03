@@ -11,7 +11,7 @@ import hashlib
 import secrets
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
@@ -21,6 +21,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from starlette.middleware.cors import CORSMiddleware
 
+import newsletter_tokens
 import resend_audience
 from email_service import (
     send_enrollment_admin_notification,
@@ -425,7 +426,7 @@ class NewsletterSelfUnsubscribe(BaseModel):
 
 
 def _token_hash(token: str) -> str:
-    """Unsubscribe tokens are stored only as a SHA-256 hash, never in plain text."""
+    """Legacy random unsubscribe tokens (issued before signed tokens) are stored only as a SHA-256 hash."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -560,14 +561,20 @@ async def health() -> Dict[str, Any]:
 async def _record_resend_sync(email: str, result: str) -> None:
     """Store the Resend sync outcome on the subscriber record (no personal data beyond the record itself)."""
     now = datetime.now(timezone.utc).isoformat()
-    fields: Dict[str, Any] = {"resend_sync_status": "synced" if result == "synced" else "pending", "resend_last_result": result}
-    if result == "synced":
+    done = result in ("synced", "unsubscribed_in_resend")
+    fields: Dict[str, Any] = {"resend_sync_status": "synced" if done else "pending", "resend_last_result": result}
+    if done:
         fields["resend_synced_at"] = now
+        fields["reactivation_pending"] = False
+    if result == "unsubscribed_in_resend":
+        # The person opted out in Resend (e.g. a Broadcast's unsubscribe link): record it here too.
+        fields.update(status="unsubscribed", unsubscribed_at=now, unsubscribe_source="resend", updated_at=now)
     await db.newsletter.update_one({"email": email}, {"$set": fields})
 
 
-async def _sync_subscriber_to_resend(email: str) -> str:
-    result = await resend_audience.subscribe_contact(email)
+async def _sync_subscriber_to_resend(email: str, reactivate: bool = True) -> str:
+    """reactivate=True only for a deliberate sign-up on the website (see resend_audience.subscribe_contact)."""
+    result = await resend_audience.subscribe_contact(email, reactivate=reactivate)
     await _record_resend_sync(email, result)
     return result
 
@@ -597,30 +604,33 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
             "already_subscribed": True,
         }
 
-    unsubscribe_token = secrets.token_urlsafe(32)
-
     if existing:
-        # Previously unsubscribed and deliberately signing up again: reactivate the same record.
+        # Previously unsubscribed and deliberately signing up again on the website:
+        # reactivate the same record. reactivation_pending tells the background sync
+        # that this person explicitly opted back in, so re-enabling them in Resend is
+        # correct even if the immediate sync below fails and is retried later.
         now = datetime.now(timezone.utc).isoformat()
+        subscriber_id = existing.get("id") or str(uuid.uuid4())  # every record has one; guard very old rows
         await db.newsletter.update_one(
             {"email": normalized_email},
             {"$set": {
+                "id": subscriber_id,
                 "status": "subscribed",
-                "unsubscribe_token_hash": _token_hash(unsubscribe_token),
                 "resubscribed_at": now,
+                "reactivation_pending": True,
+                "resend_sync_status": "pending",
                 "updated_at": now,
             }},
         )
         background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
-        await send_newsletter_welcome(normalized_email, unsubscribe_token)
-        return {"success": True, "message": "Thanks for subscribing!", "id": existing.get("id")}
+        await send_newsletter_welcome(normalized_email, newsletter_tokens.make_token(subscriber_id))
+        return {"success": True, "message": "Thanks for subscribing!", "id": subscriber_id}
 
     entry = NewsletterEntry(email=normalized_email, status="subscribed")
 
     doc = entry.model_dump()
     doc["created_at"] = doc["created_at"].isoformat()
     doc["updated_at"] = doc["updated_at"].isoformat()
-    doc["unsubscribe_token_hash"] = _token_hash(unsubscribe_token)
     try:
         result = await db.newsletter.insert_one(doc)
     except DuplicateKeyError:
@@ -636,35 +646,93 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
     # The MongoDB record is saved first; the Resend sync runs after the response
     # and a failure only marks the record for retry by the admin sync.
     background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
-    await send_newsletter_welcome(normalized_email, unsubscribe_token)
+    await send_newsletter_welcome(normalized_email, newsletter_tokens.make_token(entry.id))
 
     return {"success": True, "message": "Thanks for subscribing!", "id": entry.id}
 
 
-UNSUBSCRIBE_REPLY = {
-    "success": True,
-    "message": "If this link belonged to a subscription, it has been cancelled. You will not receive further newsletter emails.",
+UNSUBSCRIBE_MESSAGES = {
+    "unsubscribed": "You've been unsubscribed. You won't receive any more Tiny Explorers newsletter emails.",
+    "already_unsubscribed": "You're already unsubscribed. You won't receive any more Tiny Explorers newsletter emails.",
+    "invalid": "This unsubscribe link isn't valid. It may be incomplete or out of date.",
 }
+
+
+async def _find_subscriber_by_token(token: str) -> Optional[Dict[str, Any]]:
+    """Resolve a signed (v1) or legacy random token to its record. Never by email address."""
+    if newsletter_tokens.is_signed_token(token):
+        subscriber_id = newsletter_tokens.verify_token(token)
+        if not subscriber_id:
+            return None
+        return await db.newsletter.find_one({"id": subscriber_id}, {"_id": 0})
+    return await db.newsletter.find_one({"unsubscribe_token_hash": _token_hash(token)}, {"_id": 0})
+
+
+async def _unsubscribe_by_token(token: str, source: str) -> str:
+    """Idempotent unsubscribe. Returns "unsubscribed", "already_unsubscribed" or "invalid".
+
+    MongoDB is updated first (the authoritative record), then Resend. If Resend
+    fails, the record keeps resend_sync_status "pending" and the background sync
+    retries the unsubscribe; it never re-subscribes an unsubscribed record.
+    """
+    existing = await _find_subscriber_by_token(token)
+    if not existing:
+        return "invalid"
+    email = existing["email"]
+    if existing.get("status") == "unsubscribed":
+        if existing.get("resend_sync_status") != "synced":
+            await _sync_unsubscribe_to_resend(email)
+        return "already_unsubscribed"
+    now = datetime.now(timezone.utc).isoformat()
+    await db.newsletter.update_one(
+        {"email": email},
+        {"$set": {
+            "status": "unsubscribed",
+            "unsubscribed_at": now,
+            "unsubscribe_source": source,
+            "reactivation_pending": False,
+            "resend_sync_status": "pending",
+            "updated_at": now,
+        }},
+    )
+    await _sync_unsubscribe_to_resend(email)
+    return "unsubscribed"
+
+
+@api_router.get("/newsletter/unsubscribe")
+@limiter.limit("30/minute")
+async def unsubscribe_link_status(request: Request, token: str = Query(min_length=20, max_length=200)) -> Dict[str, Any]:
+    """Read-only check for the unsubscribe page: "subscribed", "unsubscribed" or "invalid".
+
+    Reveals nothing about any email address; the token itself is the secret.
+    """
+    existing = await _find_subscriber_by_token(token)
+    if not existing:
+        return {"status": "invalid"}
+    return {"status": "unsubscribed" if existing.get("status") == "unsubscribed" else "subscribed"}
 
 
 @api_router.post("/newsletter/unsubscribe")
 @limiter.limit("10/minute")
 async def self_unsubscribe(request: Request, payload: NewsletterSelfUnsubscribe) -> Dict[str, Any]:
-    """Self-service unsubscribe from the link in the welcome email.
+    """Unsubscribe from the link in a Tiny Explorers email (no login, no admin key).
 
-    Looks the subscriber up by token only, and gives the same reply whether or
-    not the token matched, so it cannot be used to discover subscribers.
+    Repeating it is safe and returns "already_unsubscribed". Only this one
+    operation is possible with a token; it cannot read or change anything else.
     """
-    token_hash = _token_hash(payload.token)
-    existing = await db.newsletter.find_one({"unsubscribe_token_hash": token_hash}, {"_id": 0})
-    if existing and existing.get("status") != "unsubscribed":
-        now = datetime.now(timezone.utc).isoformat()
-        await db.newsletter.update_one(
-            {"unsubscribe_token_hash": token_hash},
-            {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "link", "updated_at": now}},
-        )
-        await _sync_unsubscribe_to_resend(existing["email"])
-    return UNSUBSCRIBE_REPLY
+    status = await _unsubscribe_by_token(payload.token, source="link")
+    return {"success": status != "invalid", "status": status, "message": UNSUBSCRIBE_MESSAGES[status]}
+
+
+@api_router.post("/newsletter/unsubscribe/one-click")
+@limiter.limit("10/minute")
+async def one_click_unsubscribe(request: Request, token: str = Query(min_length=20, max_length=200)) -> JSONResponse:
+    """RFC 8058 one-click unsubscribe, used by mail apps from the List-Unsubscribe header."""
+    status = await _unsubscribe_by_token(token, source="one_click")
+    return JSONResponse(
+        status_code=400 if status == "invalid" else 200,
+        content={"success": status != "invalid", "status": status, "message": UNSUBSCRIBE_MESSAGES[status]},
+    )
 
 
 @api_router.get("/newsletter", response_model=List[NewsletterEntry], dependencies=[Depends(require_admin)])
@@ -765,9 +833,16 @@ async def _sync_resend_audience() -> Dict[str, Any]:
             result = await _sync_unsubscribe_to_resend(email)
             summary["unsubscribed_in_resend" if result == "synced" else "failed"] += 1
         elif not synced:
-            result = await resend_audience.subscribe_contact(email, create_segment_if_missing=True)
+            # Never re-enable a contact that opted out in Resend unless this person
+            # deliberately signed up again on the website (reactivation_pending).
+            result = await resend_audience.subscribe_contact(
+                email, create_segment_if_missing=True, reactivate=bool(row.get("reactivation_pending"))
+            )
             await _record_resend_sync(email, result)
-            summary["added_or_updated" if result == "synced" else "failed"] += 1
+            if result == "unsubscribed_in_resend":
+                summary["unsubscribes_imported_from_resend"] += 1
+            else:
+                summary["added_or_updated" if result == "synced" else "failed"] += 1
         elif await _resend_says_unsubscribed(email):
             now = datetime.now(timezone.utc).isoformat()
             await db.newsletter.update_one(
@@ -893,7 +968,8 @@ async def unsubscribe_newsletter_subscriber(payload: NewsletterUnsubscribe) -> D
     now = datetime.now(timezone.utc).isoformat()
     await db.newsletter.update_one(
         {"email": normalized_email},
-        {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "admin", "updated_at": now}},
+        {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "admin",
+                  "reactivation_pending": False, "resend_sync_status": "pending", "updated_at": now}},
     )
     resend_result = await _sync_unsubscribe_to_resend(normalized_email)
 

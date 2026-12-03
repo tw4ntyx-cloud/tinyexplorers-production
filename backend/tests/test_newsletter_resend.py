@@ -63,7 +63,7 @@ def test_new_subscriber_is_saved_then_synced(client, resend):
     r = client.post("/api/newsletter", json={"email": "Parent@Example.com "})
     assert r.status_code == 201 and r.json()["message"] == "Thanks for subscribing!"
     assert len(_rows()) == 1 and _rows()[0]["email"] == "parent@example.com"
-    resend["subscribe"].assert_awaited_once_with("parent@example.com")
+    resend["subscribe"].assert_awaited_once_with("parent@example.com", reactivate=True)
     resend["welcome"].assert_awaited_once()
     assert _rows()[0]["resend_sync_status"] == "synced"
 
@@ -299,3 +299,33 @@ def test_admin_diagnostics_requires_key_and_reveals_no_secrets(client, monkeypat
     assert body["resend"]["segments_endpoint_status"] == 403
     assert "re_test_secret_value" not in str(body)
     assert set(body) == {"database", "database_error", "resend", "newsletter_sync"}
+
+
+def test_module_background_sync_leaves_resend_opt_outs_alone(configured):
+    fake = FakeResend({("GET", "/contacts/out%40example.com"): (200, {"unsubscribed": True})})
+    with patch.object(resend_audience, "_request", new=fake):
+        assert _run(resend_audience.subscribe_contact("out@example.com", reactivate=False)) == "unsubscribed_in_resend"
+    assert not any(c[0] == "PATCH" for c in fake.calls)
+
+
+def test_module_background_sync_creates_missing_contacts(configured):
+    fake = FakeResend({
+        ("GET", "/contacts/new%40example.com"): (404, {}),
+        ("PATCH", "/contacts/new%40example.com"): (404, {}),
+        ("POST", "/contacts"): (201, {"id": "c1"}),
+    })
+    with patch.object(resend_audience, "_request", new=fake):
+        assert _run(resend_audience.subscribe_contact("new@example.com", reactivate=False)) == "synced"
+
+
+def test_welcome_email_has_visible_unsubscribe_text_part_and_one_click_headers():
+    import email_service
+    content = email_service.newsletter_welcome_content("v1.abc-123.SIG")
+    assert "Unsubscribe</a>" in content["html"] and "/unsubscribe?token=v1.abc-123.SIG" in content["html"]
+    assert "Unsubscribe at any time: " in content["text"] and "/unsubscribe?token=v1.abc-123.SIG" in content["text"]
+    assert content["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+    assert "/api/newsletter/unsubscribe/one-click?token=v1.abc-123.SIG" in content["headers"]["List-Unsubscribe"]
+    assert "mailto:hello@tinyexplorersbda.com" in content["headers"]["List-Unsubscribe"]
+    for banned in ("tinyexplorers.bm", "441", "<script", "@media"):
+        assert banned not in content["html"]
+    assert "Where Learning Blossoms, and Adventures Begin." in content["html"]

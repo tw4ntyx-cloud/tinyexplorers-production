@@ -40,7 +40,8 @@ RESEND_API_BASE = "https://api.resend.com"
 DEFAULT_SEGMENT_NAME = "Tiny Explorers Newsletter"
 TIMEOUT_SECONDS = float(os.environ.get("RESEND_CONTACTS_TIMEOUT_SECONDS", "10"))
 
-SyncResult = Literal["synced", "not_configured", "failed"]
+# "unsubscribed_in_resend": the contact opted out in Resend and was deliberately left unchanged.
+SyncResult = Literal["synced", "not_configured", "failed", "unsubscribed_in_resend"]
 
 _segment_id_cache: Optional[str] = None
 # HTTP status of the last failed segment lookup (401/403 = the key lacks Contacts access).
@@ -122,11 +123,16 @@ async def get_segment_id(create_if_missing: bool = False) -> Optional[str]:
         return None
 
 
-async def subscribe_contact(email: str, create_segment_if_missing: bool = False) -> SyncResult:
-    """Make `email` an active (not unsubscribed) contact in the newsletter segment.
+async def subscribe_contact(email: str, create_segment_if_missing: bool = False, reactivate: bool = True) -> SyncResult:
+    """Make `email` a contact in the newsletter segment.
 
-    Idempotent, with no duplicate contacts: an existing contact is updated
-    (and re-enabled if it was unsubscribed), otherwise it is created.
+    Idempotent, with no duplicate contacts: an existing contact is updated,
+    otherwise it is created.
+
+    reactivate=True (a person deliberately signing up on the website) also
+    re-enables a contact that had unsubscribed in Resend. reactivate=False
+    (background sync) never does: an opted-out contact is left untouched and
+    "unsubscribed_in_resend" is returned so the caller can record the opt-out.
     """
     if not has_api_key():
         return "not_configured"
@@ -135,6 +141,13 @@ async def subscribe_contact(email: str, create_segment_if_missing: bool = False)
         return "not_configured"
     contact = quote(email, safe="")
     try:
+        if not reactivate:
+            current = await _request("GET", f"/contacts/{contact}")
+            if current.status_code == 200 and current.json().get("unsubscribed"):
+                return "unsubscribed_in_resend"
+            if current.status_code not in (200, 404):
+                _log_failure("contact lookup", current)
+                return "failed"
         updated = await _request("PATCH", f"/contacts/{contact}", json={"unsubscribed": False})
         if updated.status_code == 404:
             created = await _request(
