@@ -126,7 +126,7 @@ export default function InquiryModal({ open, onOpenChange }) {
               Thank you for reaching out.
             </h3>
             <p id="inquiry-success-description" className="mt-3 text-brand-ink/70">
-              We’ve received your note and will respond within one business day.
+              We’ve received your note and will be in touch.
             </p>
             <button
               type="button"
@@ -273,9 +273,6 @@ export default function InquiryModal({ open, onOpenChange }) {
                   "Send inquiry"
                 )}
               </button>
-              <p className="text-center text-xs text-brand-ink/70">
-                We’ll reply within one business day.
-              </p>
             </form>
           </div>
         )}

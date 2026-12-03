@@ -34,7 +34,7 @@ export default function EnrollmentModal({ open, onOpenChange, program }) {
   const lastFocusedElementRef = useRef(null);
 
   useEffect(() => {
-    if (open && program) {
+    if (open && typeof program === "string" && program) {
       setForm((current) => ({ ...current, program }));
     }
   }, [open, program]);
@@ -119,7 +119,7 @@ export default function EnrollmentModal({ open, onOpenChange, program }) {
             </h3>
             <p id="enrollment-success-description" className="mt-3 text-brand-ink/70">
               Your inquiry is in. A member of our enrollment team will be in
-              touch within one business day.
+              touch.
             </p>
             <button
               onClick={() => close(false)}
@@ -277,9 +277,6 @@ export default function EnrollmentModal({ open, onOpenChange, program }) {
                   "Submit inquiry"
                 )}
               </button>
-              <p className="text-center text-xs text-brand-ink/70">
-                We'll reply within one business day.
-              </p>
             </form>
           </div>
         )}

@@ -991,7 +991,7 @@ async def submit_enrollment(request: Request, payload: EnrollmentCreate) -> Dict
 
     return {
         "success": True,
-        "message": "Inquiry received. Our enrollment team will reach out within one business day.",
+        "message": "Inquiry received. Our enrollment team will be in touch.",
         "id": entry.id,
     }
 
@@ -1051,7 +1051,7 @@ async def submit_admissions(request: Request, payload: AdmissionsCreate) -> Dict
 
     return {
         "success": True,
-        "message": "Your admissions request is in. Our team will reach out within one business day.",
+        "message": "Your admissions request is in. Our team will be in touch.",
         "id": entry.id,
     }
 

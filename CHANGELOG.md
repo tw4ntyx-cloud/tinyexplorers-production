@@ -5,6 +5,10 @@ History before this file existed is summarised from `git log`.
 
 ## [Unreleased]
 
+### Fixed (2026-12-03)
+- **Enrollment Inquiry could not be submitted** when opened from the footer, the Programs section button or the Adventures page: those buttons passed their click event as the "program", which the browser could not send, so no request was made ("Could not submit. Please try again."). Only a program name can now preselect a program. Regression test added.
+- Removed the unapproved "within one business day" reply promise from the enrollment, inquiry and admissions forms, their success messages, the Admissions and Parents pages and the API success messages. (Complaint-procedure timelines in the policies are unchanged.)
+
 ### Final pre-launch implementation (2026-12-03)
 - **Approved email designs implemented.** The seven automated emails (newsletter welcome; enrollment, general inquiry and admissions confirmations for families and notifications for staff) now use the approved Claude Design email system: table-based, inline-styled, 600px, mobile-responsive, with HTML and plain-text parts. Code: `backend/email_templates/`. Staff notifications have Reply-To set to the family. Only real form fields are shown; empty rows disappear; all input is escaped. No response-time promise. Times are in Bermuda local time (`tzdata` added).
 - Email images are served by the API at `/email-assets/` (stable across the domain cutover; no third-party host).

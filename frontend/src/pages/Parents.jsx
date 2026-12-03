@@ -372,7 +372,7 @@ export default function Parents() {
                 Still have a question?
               </h2>
               <p className="mx-auto mt-5 max-w-xl text-[1.0625rem] leading-[1.7] text-brand-ink/70">
-                We answer every parent email within one business day — usually faster. Or just come in.
+                Send us an email, or just come in.
               </p>
               <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
                 <Button

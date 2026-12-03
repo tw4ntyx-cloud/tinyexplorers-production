@@ -105,7 +105,7 @@ export default function AdmissionsModal({ open, onOpenChange }) {
             </h3>
             <p className="mt-3 text-brand-ink/70">
               Your admissions request is in. A member of our team will be in
-              touch within one business day.
+              touch.
             </p>
             <button
               type="button"

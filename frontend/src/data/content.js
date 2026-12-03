@@ -877,7 +877,7 @@ export const ADMISSIONS = {
     items: [
       {
         title: "Inquire",
-        desc: "Tell us a little about your child and what you're looking for. We'll respond within one business day.",
+        desc: "Tell us a little about your child and what you're looking for.",
       },
       {
         title: "Visit",

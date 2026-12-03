@@ -44,7 +44,10 @@ export default function SiteLayout() {
   const [tourOpen, setTourOpen] = useState(false);
 
   const openEnroll = (program = "") => {
-    setEnrollProgram(program);
+    // Buttons often pass openEnroll straight to onClick, which hands it the click
+    // event. Only a program name (string) may preselect a program: an event object
+    // in the form state cannot be sent as JSON, so the inquiry would never submit.
+    setEnrollProgram(typeof program === "string" ? program : "");
     setEnrollOpen(true);
   };
 

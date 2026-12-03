@@ -209,7 +209,7 @@ function ClosingCta({ onInquiry, onTour }) {
           </h2>
           <p className="mx-auto mt-5 max-w-xl text-[1.05rem] leading-[1.7] text-brand-ink/70">
             Start an inquiry, or book a 30-minute tour online when you are ready to visit.
-            We answer every message ourselves — usually within one business day.
+            We answer every message ourselves.
           </p>
           <div className="mt-9 flex flex-wrap items-center justify-center gap-3">
             <Button variant="accent" size="lg" onClick={onInquiry}>
