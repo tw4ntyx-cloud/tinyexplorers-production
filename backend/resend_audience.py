@@ -193,23 +193,30 @@ async def unsubscribe_contact(email: str) -> SyncResult:
         return "failed"
 
 
+async def contact_state(email: str) -> Optional[str]:
+    """The contact's state in Resend: "subscribed", "unsubscribed", "missing" (404), or None if unknown (error)."""
+    if not has_api_key():
+        return None
+    try:
+        response = await _request("GET", f"/contacts/{quote(email, safe='')}")
+        if response.status_code == 404:
+            return "missing"
+        if response.status_code != 200:
+            _log_failure("contact lookup", response)
+            return None
+        return "unsubscribed" if response.json().get("unsubscribed") else "subscribed"
+    except Exception as exc:  # noqa: BLE001 - never re-raised
+        _log_failure("contact lookup", exc=exc)
+        return None
+
+
 async def is_unsubscribed_in_resend(email: str) -> Optional[bool]:
     """True/False from Resend's contact record, or None if unknown (missing contact or error).
 
     Used to bring unsubscribes made through a Broadcast's unsubscribe link back into MongoDB.
     """
-    if not has_api_key():
-        return None
-    try:
-        response = await _request("GET", f"/contacts/{quote(email, safe='')}")
-        if response.status_code != 200:
-            if response.status_code != 404:
-                _log_failure("contact lookup", response)
-            return None
-        return bool(response.json().get("unsubscribed"))
-    except Exception as exc:  # noqa: BLE001 - never re-raised
-        _log_failure("contact lookup", exc=exc)
-        return None
+    state = await contact_state(email)
+    return None if state in (None, "missing") else state == "unsubscribed"
 
 
 async def diagnose() -> Dict[str, Any]:

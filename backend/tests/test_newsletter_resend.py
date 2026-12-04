@@ -45,10 +45,10 @@ def resend():
     """Mock the Resend integration as seen by the routes."""
     with patch.object(server.resend_audience, "subscribe_contact", new=AsyncMock(return_value="synced")) as sub, \
          patch.object(server.resend_audience, "unsubscribe_contact", new=AsyncMock(return_value="synced")) as unsub, \
-         patch.object(server.resend_audience, "is_unsubscribed_in_resend", new=AsyncMock(return_value=False)) as check, \
+         patch.object(server.resend_audience, "contact_state", new=AsyncMock(return_value="subscribed")) as check, \
          patch.object(server.resend_audience, "has_api_key", return_value=True), \
          patch.object(server.resend_audience, "get_segment_id", new=AsyncMock(return_value=SEGMENT)), \
-         patch.object(server, "send_newsletter_welcome", new=AsyncMock()) as welcome:
+         patch.object(server, "deliver_newsletter_welcome", new=AsyncMock(return_value=("sent", "em_test"))) as welcome:
         yield {"subscribe": sub, "unsubscribe": unsub, "check": check, "welcome": welcome}
 
 
@@ -94,7 +94,7 @@ def test_resend_exception_inside_integration_never_breaks_signup(client):
 
     with patch.object(resend_audience, "_request", new=boom), \
          patch.dict(os.environ, {"RESEND_API_KEY": "test-key", "RESEND_NEWSLETTER_SEGMENT_ID": SEGMENT}), \
-         patch.object(server, "send_newsletter_welcome", new=AsyncMock()):
+         patch.object(server, "deliver_newsletter_welcome", new=AsyncMock(return_value=("sent", "em_test"))):
         r = client.post("/api/newsletter", json={"email": "parent@example.com"})
     assert r.status_code == 201
     assert _rows()[0]["resend_sync_status"] == "pending"
@@ -145,7 +145,7 @@ def test_sync_migrates_existing_subscribers_and_respects_unsubscribes(client, re
         {"id": "4", "email": "done@example.com", "status": "unsubscribed", "resend_sync_status": "synced"},
         {"id": "5", "email": "via-link@example.com", "status": "subscribed", "resend_sync_status": "synced"},
     ]
-    resend["check"].side_effect = lambda email: email == "via-link@example.com"
+    resend["check"].side_effect = lambda email: "unsubscribed" if email == "via-link@example.com" else "subscribed"
 
     r = client.post("/api/admin/newsletter/sync", headers=ADMIN)
     assert r.status_code == 200

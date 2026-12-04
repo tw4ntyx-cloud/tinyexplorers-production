@@ -62,7 +62,8 @@ def test_staff_notifications_have_no_invalid_domain_or_broken_admin_links():
 
 
 def test_newsletter_welcome_links_to_configured_website_without_printing_it():
-    params = _captured(email_service.EmailService.send_newsletter_welcome, "subscriber@example.com", "v1.a.SIG")
+    with patch.object(email_service, "WEBSITE_URL", TEST_WEBSITE_URL):
+        params = email_service.newsletter_welcome_params("subscriber@example.com", "v1.a.SIG")
     _assert_clean(params)
     assert f'href="{TEST_WEBSITE_URL}"' in params["html"]
     assert f"{TEST_WEBSITE_URL}/unsubscribe?token=" in params["html"]

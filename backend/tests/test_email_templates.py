@@ -140,10 +140,15 @@ def test_welcome_without_token_still_offers_unsubscribe_by_email_and_never_reads
 
 
 def test_welcome_is_sent_to_the_canonical_address_with_html_text_and_headers():
-    fake = MagicMock(return_value={"id": "x"})
-    with patch.object(email_service, "RESEND_API_KEY", "dummy"), patch.object(email_service.resend.Emails, "send", fake):
-        email_service.EmailService.send_newsletter_welcome("parent@example.com", "v1.abc.SIG")
-    params = fake.call_args.args[0]
+    import asyncio
+    import httpx
+    from unittest.mock import AsyncMock
+    fake = AsyncMock(return_value=httpx.Response(200, json={"id": "x"}))
+    with patch.object(email_service, "RESEND_API_KEY", "dummy"), patch.object(email_service, "_post_email", fake):
+        outcome = asyncio.run(email_service.deliver_newsletter_welcome("parent@example.com", "v1.abc.SIG", "key-1"))
+    assert outcome == ("sent", "x")
+    params, key = fake.call_args.args
+    assert key == "key-1"
     assert params["to"] == "parent@example.com"
     assert params["from"] == "Tiny Explorers <hello@tinyexplorersbda.com>"
     assert params["html"] and params["text"]

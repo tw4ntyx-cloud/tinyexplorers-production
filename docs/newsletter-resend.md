@@ -1,6 +1,6 @@
 # Newsletter mailing list (MongoDB + Resend)
 
-_Added 2026-12-02. Signed unsubscribe links and one-click unsubscribe added 2026-12-03._
+_Added 2026-12-02. Signed unsubscribe links and one-click unsubscribe added 2026-12-03. Reliable welcome delivery added 2026-12-04._
 
 ## How it works
 
@@ -9,8 +9,8 @@ _Added 2026-12-02. Signed unsubscribe links and one-click unsubscribe added 2026
 | 1. Sign-up | The website form posts to `POST /api/newsletter` (unchanged). |
 | 2. Record | MongoDB `newsletter` collection stores the subscriber. **MongoDB is the authoritative record.** |
 | 3. Status | New sign-ups are stored as `status: subscribed`. (The old Google Group newsletter sync has been retired; older records may still say `pending`, which counts as active.) |
-| 4. Resend | Right after replying to the visitor, the backend makes the address an active contact in the Resend segment **Tiny Explorers Newsletter**. It updates an existing contact rather than creating a duplicate. |
-| 5. Welcome email | Sent once for a new or returning subscriber; never for a repeat sign-up. |
+| 4. Resend | During the request (bounded, 20 s), the backend makes the address an active contact in the Resend segment **Tiny Explorers Newsletter**. It updates an existing contact rather than creating a duplicate, and recreates one that was deleted in Resend. |
+| 5. Welcome email | Sent once per subscription period (a new sign-up, or a deliberate re-sign-up after unsubscribing), during the request, in parallel with step 4. Never for a repeat sign-up. See [Welcome email delivery](#welcome-email-delivery). |
 | 6. Public reply | Always the same neutral `{"success": true, "message": "Thanks for subscribing!"}` (HTTP 201), whether the address is new, already subscribed or returning, so the form cannot be used to find out who is on the list. |
 
 Resend replaced "Audiences" with **Contacts** and **Segments** in November 2025, and the Audiences API is deprecated:
@@ -28,6 +28,37 @@ Each subscriber record carries:
 - after a return: `resubscribed_at`, and `reactivation_pending: true` until Resend has been told about the return.
 
 **A Resend failure never loses a sign-up.** The record is saved first, its `resend_sync_status` is marked `pending`, and the automatic sync retries it.
+
+## Welcome email delivery
+
+**Why it changed (2026-12-04).** The welcome email had been moved to run after the response (FastAPI background task). Cloud Run gives a container CPU only while a request is open, so the send crawled after the response: it timed out at 10 s, sometimes still arrived late, and sometimes failed outright (a TLS error). A failed send was logged and forgotten.
+
+**Now:**
+- The subscriber record stores the welcome state **before** anything is sent:
+  - `welcome_status`: `pending`, `sent`, `failed` or `not_configured`;
+  - `welcome_idempotency_key`: `newsletter-welcome/<record id>/<subscription start>`;
+  - `welcome_attempts`, `welcome_first_attempt_at`, `welcome_last_attempt_at`, `welcome_last_result`;
+  - `welcome_sent_at` and `welcome_email_id` (Resend's id) once confirmed.
+- The first attempt runs **inside the sign-up request** (CPU allocated). It is a direct HTTPS call to Resend with a real 15 s limit (`WELCOME_SEND_TIMEOUT_SECONDS`) and the `Idempotency-Key` header.
+- If the attempt is not confirmed (timeout, network or TLS error, HTTP 429/5xx/401/403, or 409 "concurrent request"), the record stays `pending`. It is retried:
+  - every 5 minutes, and 30 seconds after every start-up, by the backend itself;
+  - by `POST /api/admin/newsletter/sync`;
+  - when the same person signs up again.
+- **No duplicates.** Every retry uses the same idempotency key. If Resend accepted an earlier attempt whose reply was lost, it returns that original result and sends nothing new. An atomic claim on `welcome_attempts` stops two requests or instances from making the same attempt, and attempts are at least 60 s apart.
+- Retries stop before Resend's 24-hour idempotency window ends (23 h, `WELCOME_RETRY_WINDOW_SECONDS`) or after 10 attempts (`WELCOME_MAX_ATTEMPTS`). The record is then marked `failed` and an error is logged, rather than risking a duplicate.
+- A request Resend itself rejects (e.g. HTTP 422, an invalid address) is marked `failed` and not retried.
+- **Opt-outs win.** An unsubscribed record is never sent a welcome, including a pending one, whether the opt-out was made on the website, by staff, or in Resend.
+- Records created before 2026-12-04 have no `welcome_status`. Whether they received a welcome is unknown, so a repeat sign-up does not send one. Only unsubscribing and signing up again starts a new welcome.
+- The public reply stays the same whatever happens to the email. The subscription itself has succeeded.
+
+Logs show only a masked address (`p***@example.com`) and record ids.
+
+## Contact deleted in Resend
+
+Deleting a contact in the Resend dashboard is **not** an unsubscribe: no opt-out is recorded, so MongoDB, the application's record, still says subscribed.
+- A new sign-up by that person recreates the contact (no second welcome if this subscription's welcome was already sent).
+- The automatic sync also finds active subscribers whose contact is missing and recreates them (`recreated_missing_contacts` in the summary). It never re-enables a contact that is marked unsubscribed in Resend.
+- To remove someone from the list, unsubscribe them (`POST /api/admin/newsletter/unsubscribe`, or their own link). Don't delete them in Resend.
 
 ## Unsubscribe
 
@@ -66,7 +97,7 @@ If Resend is unreachable at that moment, the unsubscribe still counts in MongoDB
 If someone who unsubscribed signs up again on the website form:
 - the same MongoDB record becomes active again (`resubscribed_at`, `reactivation_pending: true`);
 - their Resend contact is set back to subscribed (then `reactivation_pending: false`);
-- one welcome email is sent.
+- one welcome email is sent (a new subscription period, with a new idempotency key).
 
 **Only a deliberate sign-up on the website reactivates a contact.** The background sync never does: before adding an unsynced active subscriber it checks Resend, and if that person unsubscribed in Resend (for example from a Broadcast) it records the opt-out in MongoDB instead (`unsubscribe_source: resend`). The one exception is a record with `reactivation_pending: true`, i.e. a website re-sign-up whose immediate Resend update failed.
 
@@ -78,7 +109,10 @@ Each sync:
 - finds the segment by ID, or by name, and **creates it if missing** (only the sync can create it, never a public request);
 - adds every active subscriber not yet synced, which migrates existing subscribers;
 - pushes unsynced unsubscribes;
-- imports unsubscribes made in Resend (and never reactivates them, see above).
+- imports unsubscribes made in Resend (and never reactivates them, see above);
+- recreates active subscribers' contacts that were deleted in Resend (see above).
+
+It never sends email. Pending welcome emails are retried separately (see above).
 
 `/api/health` shows the coarse outcome, with no counts or addresses: `newsletter_sync.status` is one of
 - `ok`;

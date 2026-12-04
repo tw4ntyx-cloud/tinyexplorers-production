@@ -30,7 +30,7 @@ def client():
 
 @pytest.fixture()
 def resend():
-    with patch.object(server, "send_newsletter_welcome", new=AsyncMock()) as welcome, \
+    with patch.object(server, "deliver_newsletter_welcome", new=AsyncMock(return_value=("sent", "em_test"))) as welcome, \
          patch.object(server.resend_audience, "subscribe_contact", new=AsyncMock(return_value="synced")) as sub, \
          patch.object(server.resend_audience, "unsubscribe_contact", new=AsyncMock(return_value="synced")) as unsub:
         yield {"welcome": welcome, "subscribe": sub, "unsubscribe": unsub}

@@ -11,7 +11,7 @@ import hashlib
 import secrets
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
@@ -28,7 +28,7 @@ import email_templates
 from email_service import (
     send_form_confirmation,
     send_form_staff_notification,
-    send_newsletter_welcome,
+    deliver_newsletter_welcome,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -247,7 +247,11 @@ async def lifespan(_app: FastAPI):
     # startup_db / shutdown_db_client are defined below; they are looked up
     # when the app starts, not at import time.
     await startup_db()
-    tasks = [asyncio.create_task(_database_reconnect_loop()), asyncio.create_task(_newsletter_auto_sync_loop())]
+    tasks = [
+        asyncio.create_task(_database_reconnect_loop()),
+        asyncio.create_task(_newsletter_auto_sync_loop()),
+        asyncio.create_task(_welcome_retry_loop()),
+    ]
     try:
         yield
     finally:
@@ -587,24 +591,178 @@ async def _sync_unsubscribe_to_resend(email: str) -> str:
 
 # One neutral public reply for every successful sign-up: a new address, an address
 # that is already subscribed, and a returning subscriber all get exactly this, so
-# the form cannot be used to find out who is on the list. The welcome email is
-# sent in the background in every case, so response timing does not differ either.
+# the form cannot be used to find out who is on the list. (Response time is not
+# padded: every path does the Resend contact sync, but a new or returning sign-up
+# also sends the welcome email in parallel, so it can take slightly longer.)
 NEWSLETTER_SIGNUP_REPLY = {"success": True, "message": "Thanks for subscribing!"}
+
+# ---------- Newsletter welcome email: durable, idempotent delivery ----------
+#
+# Each subscription period (first sign-up, or a deliberate re-sign-up after
+# unsubscribing) gets exactly one welcome email. Its state is stored on the
+# subscriber record before anything is sent:
+#   welcome_status           pending | sent | failed | not_configured
+#   welcome_idempotency_key  newsletter-welcome/<record id>/<subscription start>
+#   welcome_attempts, welcome_first_attempt_at, welcome_last_attempt_at,
+#   welcome_last_result, welcome_sent_at, welcome_email_id
+# The first attempt runs inside the sign-up request (Cloud Run only gives the
+# container CPU while a request is open, so work after the response crawls and
+# times out). An unconfirmed attempt stays "pending" and is retried by
+# _welcome_retry_loop, the admin sync, or a repeat sign-up, always with the SAME
+# Idempotency-Key, so Resend sends at most one email even if an earlier attempt
+# was accepted but its response was lost. Retries stop before Resend's 24-hour
+# idempotency window ends; after that the record is marked failed (logged), never
+# re-sent blindly. Unsubscribed records are never sent a welcome.
+WELCOME_RETRY_WINDOW_SECONDS = float(os.environ.get("WELCOME_RETRY_WINDOW_SECONDS", str(23 * 3600)))
+WELCOME_MAX_ATTEMPTS = int(os.environ.get("WELCOME_MAX_ATTEMPTS", "10"))
+WELCOME_RETRY_MIN_GAP_SECONDS = float(os.environ.get("WELCOME_RETRY_MIN_GAP_SECONDS", "60"))
+WELCOME_RETRY_START_DELAY_SECONDS = float(os.environ.get("WELCOME_RETRY_START_DELAY_SECONDS", "30"))
+WELCOME_RETRY_INTERVAL_SECONDS = float(os.environ.get("WELCOME_RETRY_INTERVAL_SECONDS", "300"))
+# Upper bound for the Resend contact sync done during the sign-up request; on
+# timeout the record stays pending and the background sync finishes it.
+SIGNUP_CONTACT_SYNC_TIMEOUT_SECONDS = float(os.environ.get("SIGNUP_CONTACT_SYNC_TIMEOUT_SECONDS", "20"))
+ACTIVE_STATUSES = ["subscribed", "pending"]
+
+
+def _new_welcome_fields(subscriber_id: str, subscription_started_at: str) -> Dict[str, Any]:
+    return {
+        "welcome_status": "pending",
+        "welcome_idempotency_key": f"newsletter-welcome/{subscriber_id}/{subscription_started_at}",
+        "welcome_queued_at": subscription_started_at,
+        "welcome_attempts": 0,
+        "welcome_first_attempt_at": None,
+        "welcome_last_attempt_at": None,
+        "welcome_last_result": None,
+        "welcome_sent_at": None,
+        "welcome_email_id": None,
+    }
+
+
+def _seconds_since(iso_value: Optional[str], now: datetime) -> Optional[float]:
+    if not iso_value:
+        return None
+    try:
+        return (now - datetime.fromisoformat(iso_value)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+async def _attempt_welcome(email: str) -> Optional[str]:
+    """One delivery attempt for this subscriber's pending welcome email.
+
+    Returns the outcome ("sent", "retry", "failed", "not_configured", "expired"),
+    or None when there is nothing to do: no pending welcome, unsubscribed, an
+    attempt made less than WELCOME_RETRY_MIN_GAP_SECONDS ago, or another
+    request/instance claimed this attempt first.
+    """
+    row = await db.newsletter.find_one({"email": email}, {"_id": 0})
+    if not row or row.get("status") not in ACTIVE_STATUSES or row.get("welcome_status") != "pending":
+        return None
+    key = row.get("welcome_idempotency_key")
+    if not key or not row.get("id"):
+        return None
+    now = datetime.now(timezone.utc)
+    attempts = int(row.get("welcome_attempts") or 0)
+    since_last = _seconds_since(row.get("welcome_last_attempt_at"), now)
+    if since_last is not None and since_last < WELCOME_RETRY_MIN_GAP_SECONDS:
+        return None
+    since_first = _seconds_since(row.get("welcome_first_attempt_at"), now)
+    if attempts and (since_first is None or since_first > WELCOME_RETRY_WINDOW_SECONDS):
+        # Past Resend's idempotency window a retry could duplicate an email that was
+        # accepted without confirmation, so stop here and leave it to staff.
+        await db.newsletter.update_one(
+            {"email": email, "welcome_idempotency_key": key, "welcome_status": "pending"},
+            {"$set": {"welcome_status": "failed", "welcome_last_result": "expired"}},
+        )
+        logger.error("Newsletter welcome given up: not confirmed within the retry window (record %s)", row["id"])
+        return "expired"
+    now_iso = now.isoformat()
+    # Atomic claim: only one request or instance makes attempt number N.
+    claimed = await db.newsletter.update_one(
+        {"email": email, "welcome_idempotency_key": key, "welcome_status": "pending", "welcome_attempts": attempts,
+         "status": {"$in": ACTIVE_STATUSES}},
+        {"$set": {"welcome_attempts": attempts + 1, "welcome_last_attempt_at": now_iso,
+                  "welcome_first_attempt_at": row.get("welcome_first_attempt_at") or now_iso}},
+    )
+    if getattr(claimed, "matched_count", 0) != 1:
+        return None
+
+    outcome, detail = await deliver_newsletter_welcome(email, newsletter_tokens.make_token(row["id"]), key)
+
+    if outcome == "sent":
+        await db.newsletter.update_one(
+            {"email": email, "welcome_idempotency_key": key},
+            {"$set": {"welcome_status": "sent", "welcome_sent_at": datetime.now(timezone.utc).isoformat(),
+                      "welcome_email_id": detail, "welcome_last_result": "sent"}},
+        )
+        return outcome
+    fields: Dict[str, Any] = {"welcome_last_result": f"{outcome}:{detail}" if detail else outcome}
+    if outcome in ("failed", "not_configured"):
+        fields["welcome_status"] = outcome
+    elif attempts + 1 >= WELCOME_MAX_ATTEMPTS:
+        fields["welcome_status"] = "failed"
+        logger.error("Newsletter welcome given up after %s attempts (record %s)", attempts + 1, row["id"])
+    # Only while still pending: never overwrite a "sent" written by a concurrent attempt.
+    await db.newsletter.update_one(
+        {"email": email, "welcome_idempotency_key": key, "welcome_status": "pending"}, {"$set": fields}
+    )
+    return outcome
+
+
+async def retry_pending_welcomes(limit: int = 50) -> Dict[str, int]:
+    """Retry welcome emails that were not confirmed (same Idempotency-Key each time)."""
+    summary = {"pending": 0, "sent": 0, "retry": 0, "failed": 0}
+    rows = await db.newsletter.find({"welcome_status": "pending"}, {"_id": 0}).to_list(limit)
+    for row in rows:
+        if not row.get("email"):
+            continue
+        summary["pending"] += 1
+        outcome = await _attempt_welcome(row["email"])
+        if outcome == "sent":
+            summary["sent"] += 1
+        elif outcome == "retry":
+            summary["retry"] += 1
+        elif outcome in ("failed", "expired"):
+            summary["failed"] += 1
+    return summary
+
+
+async def _sync_contact_during_signup(email: str) -> None:
+    try:
+        await asyncio.wait_for(_sync_subscriber_to_resend(email), timeout=SIGNUP_CONTACT_SYNC_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        # The record keeps resend_sync_status "pending" (or none yet); the background sync finishes it.
+        logger.error("Resend contact sync timed out during sign-up; left for the background sync")
+
+
+async def _finish_signup(email: str, send_welcome: bool) -> None:
+    """Resend contact sync and (when due) the welcome email, in parallel, before the response.
+
+    Never raises: the subscription is already saved in MongoDB.
+    """
+    jobs = [_sync_contact_during_signup(email)]
+    if send_welcome:
+        jobs.append(_attempt_welcome(email))
+    for result in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(result, Exception):
+            logger.error("Newsletter sign-up follow-up failed (%s)", type(result).__name__)
 
 
 @api_router.post("/newsletter", status_code=201)
 @limiter.limit("10/minute")
-async def subscribe_newsletter(request: Request, payload: NewsletterCreate, background_tasks: BackgroundTasks) -> Dict[str, Any]:
+async def subscribe_newsletter(request: Request, payload: NewsletterCreate) -> Dict[str, Any]:
     # Normalize so "Foo@Example.com " and "foo@example.com" are treated as the same subscriber.
     normalized_email = payload.email.strip().lower()
 
     existing = await db.newsletter.find_one({"email": normalized_email}, {"_id": 0})
     if existing and existing.get("status") != "unsubscribed":
         # Repeat sign-up: no new record and no second welcome email. A deliberate
-        # sign-up is still honoured in Resend (re-enables the contact if it was
-        # unsubscribed there, or finishes an earlier failed sync). Runs after the
-        # response so a slow Resend never delays the visitor.
-        background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
+        # sign-up is still honoured in Resend: it re-enables the contact if it was
+        # unsubscribed there, recreates it if it was deleted there, or finishes an
+        # earlier failed sync. If this subscription's welcome was never confirmed
+        # (still "pending"), the same idempotent attempt is made again; a welcome
+        # recorded as sent, failed, or from before welcome tracking existed is not resent.
+        await _finish_signup(normalized_email, send_welcome=existing.get("welcome_status") == "pending")
         return dict(NEWSLETTER_SIGNUP_REPLY)
 
     if existing:
@@ -612,6 +770,7 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
         # reactivate the same record. reactivation_pending tells the background sync
         # that this person explicitly opted back in, so re-enabling them in Resend is
         # correct even if the immediate sync below fails and is retried later.
+        # A new subscription period gets a new welcome (with a new idempotency key).
         now = datetime.now(timezone.utc).isoformat()
         subscriber_id = existing.get("id") or str(uuid.uuid4())  # every record has one; guard very old rows
         await db.newsletter.update_one(
@@ -623,10 +782,10 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
                 "reactivation_pending": True,
                 "resend_sync_status": "pending",
                 "updated_at": now,
+                **_new_welcome_fields(subscriber_id, now),
             }},
         )
-        background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
-        background_tasks.add_task(send_newsletter_welcome, normalized_email, newsletter_tokens.make_token(subscriber_id))
+        await _finish_signup(normalized_email, send_welcome=True)
         return dict(NEWSLETTER_SIGNUP_REPLY)
 
     entry = NewsletterEntry(email=normalized_email, status="subscribed")
@@ -634,19 +793,18 @@ async def subscribe_newsletter(request: Request, payload: NewsletterCreate, back
     doc = entry.model_dump()
     doc["created_at"] = doc["created_at"].isoformat()
     doc["updated_at"] = doc["updated_at"].isoformat()
+    doc.update(_new_welcome_fields(entry.id, doc["created_at"]))
     try:
         result = await db.newsletter.insert_one(doc)
     except DuplicateKeyError:
-        # A concurrent request for the same address won the race.
+        # A concurrent request for the same address won the race; it sends the welcome.
         return dict(NEWSLETTER_SIGNUP_REPLY)
     if not getattr(result, "inserted_id", None):
         raise HTTPException(status_code=500, detail="Could not save subscription")
 
-    # The MongoDB record is saved first; the Resend sync runs after the response
-    # and a failure only marks the record for retry by the admin sync.
-    background_tasks.add_task(_sync_subscriber_to_resend, normalized_email)
-    background_tasks.add_task(send_newsletter_welcome, normalized_email, newsletter_tokens.make_token(entry.id))
-
+    # The MongoDB record (with the pending welcome) is saved first, so nothing is
+    # lost if Resend is slow or down: a failure only leaves it for a retry.
+    await _finish_signup(normalized_email, send_welcome=True)
     return dict(NEWSLETTER_SIGNUP_REPLY)
 
 
@@ -771,7 +929,8 @@ async def sync_newsletter_subscribers() -> Dict[str, Any]:
     The old Google Group newsletter sync has been retired: Resend Contacts and
     the "Tiny Explorers Newsletter" segment are the mailing list now.
     """
-    return {"success": True, "resend": await _sync_resend_audience()}
+    resend_summary = await _sync_resend_audience()
+    return {"success": True, "resend": resend_summary, "welcome_retry": await retry_pending_welcomes()}
 
 
 RESEND_SYNC_PAUSE_SECONDS = float(os.environ.get("RESEND_SYNC_PAUSE_SECONDS", "0.6"))  # stays under Resend's rate limit
@@ -780,10 +939,10 @@ RESEND_SYNC_PAUSE_SECONDS = float(os.environ.get("RESEND_SYNC_PAUSE_SECONDS", "0
 RESEND_SYNC_BATCH = int(os.environ.get("RESEND_SYNC_BATCH", "100"))
 
 
-async def _resend_says_unsubscribed(email: str) -> bool:
-    unsubscribed = await resend_audience.is_unsubscribed_in_resend(email)
+async def _resend_contact_state(email: str) -> Optional[str]:
+    state = await resend_audience.contact_state(email)
     await db.newsletter.update_one({"email": email}, {"$set": {"resend_checked_at": datetime.now(timezone.utc).isoformat()}})
-    return bool(unsubscribed)
+    return state
 
 
 async def _sync_resend_audience() -> Dict[str, Any]:
@@ -795,7 +954,11 @@ async def _sync_resend_audience() -> Dict[str, Any]:
     3. Active subscribers who unsubscribed through a Broadcast's unsubscribe link in
        Resend are marked unsubscribed in MongoDB,
        so an unsubscribe made in Resend is never undone by this sync.
-    Never deletes a record.
+    4. Active subscribers whose contact no longer exists in Resend (deleted there,
+       which is not an unsubscribe: no opt-out is recorded) are recreated from
+       MongoDB as subscribed contacts. To remove someone, unsubscribe them
+       (admin endpoint or their link); an opted-out contact is never re-enabled.
+    Never deletes a record and never sends email.
     """
     summary: Dict[str, Any] = {
         "configured": resend_audience.has_api_key(),
@@ -803,6 +966,7 @@ async def _sync_resend_audience() -> Dict[str, Any]:
         "added_or_updated": 0,
         "unsubscribed_in_resend": 0,
         "unsubscribes_imported_from_resend": 0,
+        "recreated_missing_contacts": 0,
         "failed": 0,
         "more_to_do": False,
     }
@@ -842,13 +1006,26 @@ async def _sync_resend_audience() -> Dict[str, Any]:
                 summary["unsubscribes_imported_from_resend"] += 1
             else:
                 summary["added_or_updated" if result == "synced" else "failed"] += 1
-        elif await _resend_says_unsubscribed(email):
-            now = datetime.now(timezone.utc).isoformat()
-            await db.newsletter.update_one(
-                {"email": email},
-                {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "resend", "updated_at": now}},
-            )
-            summary["unsubscribes_imported_from_resend"] += 1
+        else:
+            state = await _resend_contact_state(email)
+            if state == "unsubscribed":
+                now = datetime.now(timezone.utc).isoformat()
+                await db.newsletter.update_one(
+                    {"email": email},
+                    {"$set": {"status": "unsubscribed", "unsubscribed_at": now, "unsubscribe_source": "resend", "updated_at": now}},
+                )
+                summary["unsubscribes_imported_from_resend"] += 1
+            elif state == "missing":
+                # reactivate=False: if the contact reappeared meanwhile as opted out, it stays opted out.
+                result = await resend_audience.subscribe_contact(email, create_segment_if_missing=True, reactivate=False)
+                await _record_resend_sync(email, result)
+                if result == "synced":
+                    summary["recreated_missing_contacts"] += 1
+                    logger.info("Recreated a newsletter contact that was missing from Resend (record %s)", row.get("id"))
+                elif result == "unsubscribed_in_resend":
+                    summary["unsubscribes_imported_from_resend"] += 1
+                else:
+                    summary["failed"] += 1
         calls += 1
         await asyncio.sleep(RESEND_SYNC_PAUSE_SECONDS)
     return summary
@@ -950,6 +1127,28 @@ async def _newsletter_auto_sync_loop() -> None:
             newsletter_sync_state.update(status="error", last_run=datetime.now(timezone.utc).isoformat())
             state = newsletter_sync_state
         await asyncio.sleep(NEWSLETTER_SYNC_INTERVAL_SECONDS if state.get("status") == "ok" else NEWSLETTER_SYNC_RETRY_SECONDS)
+
+
+NEWSLETTER_WELCOME_RETRY = os.environ.get("NEWSLETTER_WELCOME_RETRY", "true").strip().lower() not in ("0", "false", "no")
+
+
+async def _welcome_retry_loop() -> None:
+    """Retry unconfirmed welcome emails (see _attempt_welcome). Cheap when nothing is
+    pending: one query on the (small) newsletter collection. Also runs shortly after
+    every cold start, so a welcome left pending when an instance shut down is retried
+    by the next instance (within the idempotency window)."""
+    if not NEWSLETTER_WELCOME_RETRY:
+        return
+    await asyncio.sleep(WELCOME_RETRY_START_DELAY_SECONDS)
+    while True:
+        if mongo_status != "unavailable":
+            try:
+                summary = await retry_pending_welcomes()
+                if summary["pending"]:
+                    logger.info("Newsletter welcome retry: %s", summary)
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                logger.error("Newsletter welcome retry crashed (%s)", type(exc).__name__)
+        await asyncio.sleep(WELCOME_RETRY_INTERVAL_SECONDS)
 
 
 @api_router.post("/admin/newsletter/unsubscribe", dependencies=[Depends(require_admin)])

@@ -9,15 +9,18 @@ design system (backend/email_templates/):
 
 Every email has an HTML and a plain-text part. Staff notifications set
 Reply-To to the family's address. Sending never blocks or fails a request:
-the submission is already saved, email is best-effort.
+the submission is already saved. Form emails are best-effort; the newsletter
+welcome is tracked and retried idempotently by server.py (see
+deliver_newsletter_welcome).
 """
 
 import asyncio
 import logging
 import os
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import quote
 
+import httpx
 import resend
 
 import email_templates
@@ -39,6 +42,12 @@ WEBSITE_URL = os.environ.get("WEBSITE_URL", "https://tw4ntyx-cloud.github.io/tin
 # worker thread (so it never blocks the event loop) and the request stops
 # waiting after this many seconds; the submission is already persisted by then.
 EMAIL_SEND_TIMEOUT_SECONDS = float(os.environ.get("EMAIL_SEND_TIMEOUT_SECONDS", "10"))
+
+# The newsletter welcome is sent with a direct HTTPS call to Resend instead of the
+# SDK, so it has a real network timeout and an Idempotency-Key (see
+# deliver_newsletter_welcome). Total time allowed for one attempt:
+RESEND_EMAILS_URL = "https://api.resend.com/emails"
+WELCOME_SEND_TIMEOUT_SECONDS = float(os.environ.get("WELCOME_SEND_TIMEOUT_SECONDS", "15"))
 
 # Public backend URL, used for the one-click unsubscribe endpoint in email headers
 # (RFC 8058). Not derived from request headers, so it cannot be spoofed.
@@ -92,6 +101,93 @@ def newsletter_welcome_content(unsubscribe_token: Optional[str], email: str = ""
     return {"subject": rendered.subject, "html": rendered.html, "text": rendered.text, "headers": headers}
 
 
+def newsletter_welcome_params(email: str, unsubscribe_token: Optional[str]) -> Dict[str, Any]:
+    """The Resend request body of the welcome email. Deterministic for a given
+    subscriber, so a retry under the same Idempotency-Key sends the same body."""
+    content = newsletter_welcome_content(unsubscribe_token, email)
+    params: Dict[str, Any] = {
+        "from": _from_header(),
+        "to": email,
+        "subject": _one_line(content["subject"]),
+        "html": content["html"],
+        "text": content["text"],
+    }
+    if content["headers"]:
+        params["headers"] = content["headers"]
+    return params
+
+
+async def _post_email(params: Dict[str, Any], idempotency_key: str) -> httpx.Response:
+    timeout = httpx.Timeout(WELCOME_SEND_TIMEOUT_SECONDS, connect=5.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        return await client.post(
+            RESEND_EMAILS_URL,
+            json=params,
+            headers={
+                "Authorization": f"Bearer {RESEND_API_KEY}",
+                "Content-Type": "application/json",
+                "Idempotency-Key": idempotency_key,
+            },
+        )
+
+
+def _error_name(response: httpx.Response) -> str:
+    try:
+        return str(response.json().get("name") or "")
+    except Exception:  # noqa: BLE001 - body is informational only
+        return ""
+
+
+# Outcomes of one welcome delivery attempt:
+#   "sent"           Resend accepted it (or already had, under this Idempotency-Key)
+#   "retry"          not confirmed (timeout, network error, 429, 5xx, auth); safe to
+#                    retry with the SAME key: Resend sends at most one email per key
+#   "failed"         Resend rejected the request itself (e.g. invalid address); not retried
+#   "not_configured" no RESEND_API_KEY (local development)
+async def deliver_newsletter_welcome(email: str, unsubscribe_token: Optional[str], idempotency_key: str) -> Tuple[str, Optional[str]]:
+    """Send the newsletter welcome once. Returns (outcome, detail).
+
+    detail is the Resend email id when sent, otherwise a short error label
+    (never the address or the response body). Never raises.
+    """
+    if not RESEND_API_KEY:
+        logger.warning(f"Email disabled (RESEND_API_KEY not set): would send newsletter welcome to {_mask_email(email)}")
+        return "not_configured", None
+    try:
+        params = newsletter_welcome_params(email, unsubscribe_token)
+    except Exception as e:  # noqa: BLE001 - a template error must not break the sign-up
+        logger.error(f"Newsletter welcome could not be rendered: {type(e).__name__}")
+        return "failed", "render_error"
+    try:
+        response = await asyncio.wait_for(_post_email(params, idempotency_key), timeout=WELCOME_SEND_TIMEOUT_SECONDS)
+    except (asyncio.TimeoutError, httpx.TimeoutException) as e:
+        # Resend may or may not have accepted it; a retry with the same key cannot duplicate it.
+        logger.error(f"Newsletter welcome to {_mask_email(email)} not confirmed ({type(e).__name__}); will retry")
+        return "retry", type(e).__name__
+    except Exception as e:  # noqa: BLE001 - network errors (TLS, connection reset, ...)
+        logger.error(f"Newsletter welcome to {_mask_email(email)} not confirmed ({type(e).__name__}); will retry")
+        return "retry", type(e).__name__
+    status = response.status_code
+    if status in (200, 201):
+        try:
+            email_id = str(response.json().get("id") or "") or None
+        except Exception:  # noqa: BLE001
+            email_id = None
+        logger.info(f"Email sent: newsletter welcome to {_mask_email(email)}")
+        return "sent", email_id
+    name = _error_name(response)
+    if status == 409 and name == "invalid_idempotent_request":
+        # This key was already used for an earlier request (with a different body,
+        # e.g. after a template change): that request was processed, so do not send again.
+        logger.warning(f"Newsletter welcome to {_mask_email(email)} was already processed under its idempotency key")
+        return "sent", None
+    if status in (401, 403, 409, 429) or status >= 500:
+        logger.error(f"Newsletter welcome to {_mask_email(email)} not sent (status={status} {name}); will retry")
+        return "retry", f"http_{status}"
+    logger.error(f"Newsletter welcome to {_mask_email(email)} rejected by Resend (status={status} {name})")
+    return "failed", f"http_{status}"
+
+
 class EmailService:
     """Blocking Resend calls; always run through _send_off_event_loop."""
 
@@ -119,13 +215,6 @@ class EmailService:
         except Exception as e:  # noqa: BLE001 - email is best-effort
             logger.error(f"Failed to send {kind} to {_mask_email(to)}: {type(e).__name__}: {e}")
             return None
-
-    @staticmethod
-    def send_newsletter_welcome(email: str, unsubscribe_token: Optional[str] = None):
-        """Send the welcome email to a new (or returning) newsletter subscriber."""
-        content = newsletter_welcome_content(unsubscribe_token, email)
-        rendered = RenderedEmail(content["subject"], "", content["html"], content["text"])
-        return EmailService.send_rendered(email, rendered, "newsletter welcome", headers=content["headers"] or None)
 
     @staticmethod
     def send_form_confirmation(kind: str, submission: Mapping[str, Any]):
@@ -165,12 +254,6 @@ async def _send_off_event_loop(send: Callable[..., Any], **kwargs: Any) -> Any:
     except Exception as e:  # noqa: BLE001 - last-resort guard, e.g. a template error
         logger.error(f"Unexpected email error in {name}: {type(e).__name__}: {e}")
     return None
-
-
-async def send_newsletter_welcome(email: str, unsubscribe_token: Optional[str] = None):
-    return await _send_off_event_loop(
-        EmailService.send_newsletter_welcome, email=email, unsubscribe_token=unsubscribe_token
-    )
 
 
 async def send_form_confirmation(kind: str, submission: Mapping[str, Any]):

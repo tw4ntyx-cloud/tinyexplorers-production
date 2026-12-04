@@ -5,6 +5,15 @@ History before this file existed is summarised from `git log`.
 
 ## [Unreleased]
 
+### Fixed (2026-12-04)
+- **Newsletter welcome emails were not reliably sent.** Since 2026-12-03 the welcome was sent after the response (background task). On Cloud Run the container gets almost no CPU then, so sends timed out (10 s), sometimes arrived late, and sometimes failed (TLS error); failures were not retried.
+  - The welcome is now sent during the sign-up request, through a direct Resend call with a real timeout and an `Idempotency-Key`.
+  - Its state is stored on the subscriber record. An unconfirmed send is retried (every 5 min, after each start-up, by the admin sync, or on a repeat sign-up) with the same key, so an email Resend already accepted is never sent twice. Retries stop inside Resend's 24 h idempotency window.
+  - Unsubscribed people are never sent a welcome.
+  - The Resend contact sync also runs during the request (bounded).
+- **Contacts deleted in Resend** while still subscribed in MongoDB are recreated by sign-up and by the automatic sync. A deletion is not treated as an unsubscribe, and real Resend opt-outs are still respected.
+- Docs: `docs/newsletter-resend.md` ("Welcome email delivery", "Contact deleted in Resend").
+
 ### Fixed (2026-12-03)
 - **Enrollment Inquiry could not be submitted** when opened from the footer, the Programs section button or the Adventures page: those buttons passed their click event as the "program", which the browser could not send, so no request was made ("Could not submit. Please try again."). Only a program name can now preselect a program. Regression test added.
 - Removed the unapproved "within one business day" reply promise from the enrollment, inquiry and admissions forms, their success messages, the Admissions and Parents pages and the API success messages. (Complaint-procedure timelines in the policies are unchanged.)

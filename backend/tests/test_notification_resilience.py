@@ -103,7 +103,7 @@ class TestNotificationFailureNeverLosesSubmission:
 
     def test_newsletter_persists_and_returns_201_even_when_resend_raises(self, client):
         with patch.object(email_service, "RESEND_API_KEY", "dummy-key-for-test"), patch.object(
-            email_service.resend.Emails, "send", side_effect=RuntimeError("Resend is temporarily unavailable")
+            email_service, "_post_email", side_effect=RuntimeError("Resend is temporarily unavailable")
         ):
             resp = client.post(
                 "/api/newsletter",

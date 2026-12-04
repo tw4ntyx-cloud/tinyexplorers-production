@@ -40,7 +40,7 @@ def test_auto_sync_migrates_until_done_and_reports_ok():
          patch.object(server.resend_audience, "has_api_key", return_value=True), \
          patch.object(server.resend_audience, "get_segment_id", new=AsyncMock(return_value="seg")), \
          patch.object(server.resend_audience, "subscribe_contact", new=AsyncMock(return_value="synced")) as sub, \
-         patch.object(server.resend_audience, "is_unsubscribed_in_resend", new=AsyncMock(return_value=False)):
+         patch.object(server.resend_audience, "contact_state", new=AsyncMock(return_value="subscribed")):
         state = _run(server.run_newsletter_sync_until_done())
     assert state["status"] == "ok" and state["last_summary"]["added_or_updated"] == 5
     assert sub.await_count == 5

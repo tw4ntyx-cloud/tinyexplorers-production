@@ -1,8 +1,10 @@
 """Slow email delivery must not block unrelated requests or hang submissions.
 
-The Resend SDK is synchronous with no HTTP timeout. These tests replace a send
-with a blocking sleep and check that (1) other requests are served while it
-runs, and (2) the submission response is bounded by EMAIL_SEND_TIMEOUT_SECONDS.
+The Resend SDK (form emails) is synchronous with no HTTP timeout. These tests
+replace a send with a blocking sleep and check that (1) other requests are
+served while it runs, and (2) the submission response is bounded by
+EMAIL_SEND_TIMEOUT_SECONDS. The newsletter welcome has its own async sender;
+see test_newsletter_welcome_delivery.py.
 """
 import asyncio
 import os
@@ -24,6 +26,10 @@ import email_service
 import server  # noqa: E402
 
 SLOW_SECONDS = 1.0
+
+
+def _enrollment(email):
+    return {"parent_name": "Sam", "email": email, "child_age": "3", "program": "Preschool"}
 
 
 def _slow_send(*args, **kwargs):
@@ -49,7 +55,7 @@ def test_slow_email_does_not_block_other_requests():
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             start = time.perf_counter()
             signup = asyncio.create_task(
-                _timed(client.post("/api/newsletter", json={"email": "slow@example.com"}))
+                _timed(client.post("/api/enrollment", json=_enrollment("slow@example.com")))
             )
             await asyncio.sleep(0.1)  # let the signup reach the email send
             health = await client.get("/api/health")
@@ -59,7 +65,7 @@ def test_slow_email_does_not_block_other_requests():
             signup_response, signup_elapsed = await signup
             return health, health_elapsed, signup_response, signup_elapsed
 
-    with patch.object(email_service.EmailService, "send_newsletter_welcome", side_effect=_slow_send):
+    with patch.object(email_service.EmailService, "send_form_confirmation", side_effect=_slow_send):
         health, health_elapsed, signup, signup_elapsed = asyncio.run(scenario())
 
     assert health.status_code == 200
@@ -72,10 +78,10 @@ def test_email_wait_is_bounded_by_timeout():
     async def scenario():
         transport = httpx.ASGITransport(app=server.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await _timed(client.post("/api/newsletter", json={"email": "timeout@example.com"}))
+            return await _timed(client.post("/api/enrollment", json=_enrollment("timeout@example.com")))
 
     with patch.object(email_service, "EMAIL_SEND_TIMEOUT_SECONDS", 0.2), patch.object(
-        email_service.EmailService, "send_newsletter_welcome", side_effect=_slow_send
+        email_service.EmailService, "send_form_confirmation", side_effect=_slow_send
     ):
         response, elapsed = asyncio.run(scenario())
 
@@ -87,10 +93,10 @@ def test_email_errors_are_contained():
     async def scenario():
         transport = httpx.ASGITransport(app=server.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await client.post("/api/newsletter", json={"email": "boom@example.com"})
+            return await client.post("/api/enrollment", json=_enrollment("boom@example.com"))
 
     with patch.object(
-        email_service.EmailService, "send_newsletter_welcome", side_effect=RuntimeError("unexpected")
+        email_service.EmailService, "send_form_confirmation", side_effect=RuntimeError("unexpected")
     ):
         response = asyncio.run(scenario())
 
